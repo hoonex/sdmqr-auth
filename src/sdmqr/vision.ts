@@ -15,17 +15,27 @@
 
 import jsQR from 'jsqr';
 import QRCode from 'qrcode';
-import { bytesToHex, hexToBytes, verifyUrlEd25519 } from './crypto';
-import { bitsToBytes, getCodedBitLength, hammingDecodeBits } from './hamming';
+import { bytesToHex, hexToBytes, signUrlEd25519, verifyUrlEd25519 } from './crypto';
+import {
+  bitsToBytes,
+  bytesToBits,
+  getCodedBitLength,
+  HAMMING_MODES,
+  hammingDecodeBits,
+  hammingEncodeBits,
+} from './hamming';
 import {
   decodeQrFormatInfo,
   decodeSecondaryPrefix,
+  encodeSecondaryPrefix,
   getBottomRightAlignmentCenter,
   getQrFunctionMask,
   PREFIX_CODED_BITS,
   SIGNATURE_RAW_BITS,
 } from './qrLayout';
 import type {
+  GroundTruthComparison,
+  HammingMode,
   OrientationSample,
   Point2D,
   QrEccLevel,
@@ -891,11 +901,11 @@ export async function verifySdmqrImage(
     return {
       ok: false,
       status: 'NO_SECONDARY_CHANNEL',
-      summary: '일반 QR코드 (전자서명 없음)',
+      summary: '보조 채널 미검출 (일반 QR이거나 초점 부족)',
       detail:
         meanOrientationConfidence < 0.12
-          ? `타원 방향 신호가 검출되지 않았습니다 (평균 기울기 신뢰도 ${(meanOrientationConfidence * 100).toFixed(1)}%). 출처 인증이 없는 일반 사각형 QR코드입니다.`
-          : '타원 방향 프리픽스(SECDED 헤더)를 해독하지 못했습니다. 초점이 흔들렸거나 SDMQR 형식이 아닌 QR코드입니다.',
+          ? `타원 방향 신호가 약합니다 (평균 기울기 신호 ${(meanOrientationConfidence * 100).toFixed(1)}%). 보조 채널이 없는 일반 사각형 QR이거나 초점이 크게 흐려졌습니다.`
+          : `타원 방향 프리픽스(SECDED 헤더)를 해독하지 못했습니다 (평균 기울기 신호 ${(meanOrientationConfidence * 100).toFixed(1)}%). 일반 QR이거나 촬영·인쇄 오류로 프리픽스가 손상되었습니다.`,
       decodedUrl,
       qrVersion: version,
       gridSize,
@@ -912,6 +922,8 @@ export async function verifySdmqrImage(
       corners,
       unwarpedImage: unwarped,
       orientationSamples,
+      rawBits,
+      softScores,
     };
   }
 
@@ -923,8 +935,8 @@ export async function verifySdmqrImage(
     return {
       ok: false,
       status: 'DECODE_ERROR',
-      summary: '보조 채널 비트 길이 부족',
-      detail: `필요 비트(${PREFIX_CODED_BITS + codedPayloadLen}b)보다 검출된 어두운 데이터 모듈(${rawBits.length}개)이 부족합니다.`,
+      summary: '확인 실패 (보조 채널 비트 길이 부족)',
+      detail: `필요 비트(${PREFIX_CODED_BITS + codedPayloadLen}b)보다 검출된 어두운 데이터 모듈(${rawBits.length}개)이 부족합니다. 프리픽스 오판독 또는 촬영 오류일 수 있습니다.`,
       decodedUrl,
       qrVersion: version,
       gridSize,
@@ -944,6 +956,8 @@ export async function verifySdmqrImage(
       corners,
       unwarpedImage: unwarped,
       orientationSamples,
+      rawBits,
+      softScores,
     };
   }
 
@@ -968,11 +982,11 @@ export async function verifySdmqrImage(
     return {
       ok: true,
       status: 'AUTHENTIC',
-      summary: '정품 인증 완료 (진본 QR)',
+      summary: '정품 서명 확인 완료',
       detail:
         hammingOut.errorsCorrected > 0
-          ? `해밍코드가 ${hammingOut.errorsCorrected}비트 촬영 오류를 자동 복원한 뒤 공식 공개키 Ed25519 전자서명 검증을 통과했습니다!`
-          : '타원 방향에 숨겨진 Ed25519 전자서명이 공식 공개키 및 QR 주소와 100% 일치합니다.',
+          ? `해밍 디코더 보정(보고 ${hammingOut.errorsCorrected}건) 후 신뢰 공개키 Ed25519 전자서명 검증을 통과했습니다.`
+          : '타원 방향의 Ed25519 전자서명이 신뢰 공개키 및 QR 주소와 일치합니다.',
       decodedUrl,
       qrVersion: version,
       gridSize,
@@ -993,16 +1007,18 @@ export async function verifySdmqrImage(
       corners,
       unwarpedImage: unwarped,
       orientationSamples,
+      rawBits,
+      softScores,
     };
   }
 
-  // 8. Classify failure / Qshing attack type!
+  // 8. Honest failure classification (program cannot distinguish forgery from optical read errors)
   if (expectedKeyId !== undefined && detectedKeyId !== expectedKeyId) {
     return {
       ok: false,
       status: 'UNTRUSTED_KEY',
-      summary: '위험: 미등록 키(공격자 키)로 서명됨',
-      detail: `서명자 KeyID(0x${detectedKeyId.toString(16).padStart(2, '0').toUpperCase()})가 공식 신뢰 공개키(0x${expectedKeyId.toString(16).padStart(2, '0').toUpperCase()})와 다릅니다. 공격자가 자신의 개인키로 서명한 가짜 QR(사례 ④)입니다.`,
+      summary: '확인 실패 (미등록 키 서명 또는 프리픽스 판독 오류)',
+      detail: `감지된 KeyID(0x${detectedKeyId.toString(16).padStart(2, '0').toUpperCase()})가 신뢰 공개키(0x${expectedKeyId.toString(16).padStart(2, '0').toUpperCase()})와 다릅니다. 다른 개인키로 서명된 QR이거나, 촬영 오류로 프리픽스가 잘못 읽혔을 수 있습니다 (평균 기울기 신호 ${(meanOrientationConfidence * 100).toFixed(1)}%).`,
       decodedUrl,
       qrVersion: version,
       gridSize,
@@ -1023,6 +1039,8 @@ export async function verifySdmqrImage(
       corners,
       unwarpedImage: unwarped,
       orientationSamples,
+      rawBits,
+      softScores,
     };
   }
 
@@ -1030,8 +1048,8 @@ export async function verifySdmqrImage(
     return {
       ok: false,
       status: 'DECODE_ERROR',
-      summary: '검증 실패: 서명 위조 또는 심각한 손상 (SECDED 2비트 오류 검출)',
-      detail: `SECDED(8,4)가 정정 불가능한 2비트 이상 오류를 ${hammingOut.doubleErrorsDetected}개 블록에서 검출했으며 전자서명 검증에 실패했습니다. 서명이 위조되었거나(사례 ③) 촬영 초점이 크게 흐려졌습니다.`,
+      summary: '확인 실패 (가짜이거나 판독 오류 · SECDED 2비트 오류 검출)',
+      detail: `SECDED(8,4)가 정정 불가능한 2비트 이상 오류를 ${hammingOut.doubleErrorsDetected}개 블록에서 검출했습니다. 초점 흐림·반사·인쇄 번짐 등 촬영 오류이거나 손상된 QR일 수 있습니다 (평균 기울기 신호 ${(meanOrientationConfidence * 100).toFixed(1)}%).`,
       decodedUrl,
       qrVersion: version,
       gridSize,
@@ -1052,15 +1070,16 @@ export async function verifySdmqrImage(
       corners,
       unwarpedImage: unwarped,
       orientationSamples,
+      rawBits,
+      softScores,
     };
   }
 
   return {
     ok: false,
     status: 'SIGNATURE_MISMATCH',
-    summary: '큐싱 경고: URL 변조 또는 전자서명 불일치!',
-    detail:
-      '공식 KeyID를 표방하고 있으나 QR의 URL과 타원 방향 전자서명이 일치하지 않습니다. 주소만 피싱 사이트로 바꿔치기했거나(사례 ②) 잘못된 서명을 넣은 가짜 QR(사례 ③)입니다!',
+    summary: '확인 실패 (가짜 QR이거나 촬영·판독 오류)',
+    detail: `QR 주소와 타원 방향 서명이 일치하지 않습니다. 주소 변조·서명 위조 QR이거나, 초점 흐림·조명 반사 등으로 해밍 오류정정 한계를 넘어 판독 오류가 발생했을 수 있습니다 (평균 기울기 신호 ${(meanOrientationConfidence * 100).toFixed(1)}%, 디코더 보정 보고 ${hammingOut.errorsCorrected}건).`,
     decodedUrl,
     qrVersion: version,
     gridSize,
@@ -1081,5 +1100,100 @@ export async function verifySdmqrImage(
     corners,
     unwarpedImage: unwarped,
     orientationSamples,
+    rawBits,
+    softScores,
+  };
+}
+
+/**
+ * Compares raw demodulated ellipse bits from a photographed/scanned VerifyResult against the exact
+ * known ground-truth embedded bits of an authentic SDMQR for `(url, hammingMode, interleave, privateKeyHex)`.
+ *
+ * Unlike `hammingErrorsCorrected` (which is only the decoder's syndrome report and can count miscorrections
+ * or repetition disagreements), this measures TRUE physical raw bit errors and true BER (%)!
+ */
+export async function compareVerifyResultWithGroundTruth(
+  result: VerifyResult,
+  officialPrivateKeyHex: string,
+  override?: {
+    url?: string;
+    hammingMode?: HammingMode;
+    interleave?: boolean;
+  }
+): Promise<GroundTruthComparison | null> {
+  if (!result.rawBits || !result.softScores) return null;
+
+  const url = (override?.url ?? result.decodedUrl ?? '').trim();
+  const hammingMode = override?.hammingMode ?? result.detectedHammingMode;
+  const interleave = override?.interleave ?? result.detectedInterleave ?? true;
+  if (!url || !hammingMode) return null;
+
+  const { signature, keyId } = await signUrlEd25519(url, officialPrivateKeyHex);
+  const expectedPrefix = encodeSecondaryPrefix({ hammingMode, interleave, keyId });
+  const expectedPayload = hammingEncodeBits(bytesToBits(signature), hammingMode, interleave);
+
+  const totalExpected = expectedPrefix.length + expectedPayload.length;
+  const comparedBits = Math.min(result.rawBits.length, totalExpected);
+  if (comparedBits < PREFIX_CODED_BITS) return null;
+
+  const expectedAll = new Uint8Array(totalExpected);
+  expectedAll.set(expectedPrefix, 0);
+  expectedAll.set(expectedPayload, expectedPrefix.length);
+
+  const measuredErrorMask = new Uint8Array(comparedBits);
+  const alignedMargins = new Float32Array(comparedBits);
+
+  let prefixBitErrors = 0;
+  let payloadBitErrors = 0;
+
+  for (let i = 0; i < comparedBits; i++) {
+    const exp = expectedAll[i];
+    const obs = result.rawBits[i];
+    const isErr = exp !== obs ? 1 : 0;
+    measuredErrorMask[i] = isErr;
+    // Polarity-aligned signed margin: >0 means observed score had correct sign, <0 means flipped
+    alignedMargins[i] = exp === 1 ? result.softScores[i] : -result.softScores[i];
+    if (isErr) {
+      if (i < PREFIX_CODED_BITS) prefixBitErrors++;
+      else payloadBitErrors++;
+    }
+  }
+
+  // Exact per-block error histogram on the de-interleaved payload codewords
+  const info = HAMMING_MODES[hammingMode];
+  const blockCount = Math.ceil(SIGNATURE_RAW_BITS / info.k);
+  let blocksWith0Err = 0;
+  let blocksWith1Err = 0;
+  let blocksWith2PlusErr = 0;
+
+  if (comparedBits >= totalExpected) {
+    for (let b = 0; b < blockCount; b++) {
+      let blockErrs = 0;
+      for (let pos = 0; pos < info.n; pos++) {
+        const payloadIdx = interleave ? pos * blockCount + b : b * info.n + pos;
+        if (measuredErrorMask[PREFIX_CODED_BITS + payloadIdx] === 1) {
+          blockErrs++;
+        }
+      }
+      if (blockErrs === 0) blocksWith0Err++;
+      else if (blockErrs === 1) blocksWith1Err++;
+      else blocksWith2PlusErr++;
+    }
+  }
+
+  const totalRawBitErrors = prefixBitErrors + payloadBitErrors;
+  const rawBerPct = Math.round((totalRawBitErrors / comparedBits) * 10000) / 100;
+
+  return {
+    comparedBits,
+    prefixBitErrors,
+    payloadBitErrors,
+    totalRawBitErrors,
+    rawBerPct,
+    blocksWith0Err,
+    blocksWith1Err,
+    blocksWith2PlusErr,
+    measuredErrorMask,
+    alignedMargins,
   };
 }

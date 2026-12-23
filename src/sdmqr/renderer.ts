@@ -283,7 +283,7 @@ export function renderFourCasePrintSheet(
   ctx.fillStyle = '#475569';
   ctx.font = '20px "Pretendard", "Malgun Gothic", sans-serif';
   ctx.fillText(
-    `오류정정: ${modeInfo.label}  |  QR v${cases.normal.qrVersion} (${cases.normal.gridSize}×${cases.normal.gridSize})  |  권장 인쇄 폭: 약 ${cases.normal.recommendedPrintMm} mm  |  KeyID: 0x${cases.normal.keyId.toString(16).padStart(2, '0').toUpperCase()}`,
+    `오류정정: ${modeInfo.label}  |  QR v${cases.normal.qrVersion} (${cases.normal.gridSize}×${cases.normal.gridSize} 모듈)  |  KeyID: 0x${cases.normal.keyId.toString(16).padStart(2, '0').toUpperCase()}`,
     70,
     120
   );
@@ -309,8 +309,8 @@ export function renderFourCasePrintSheet(
       code: cases.tamperedUrl,
     },
     {
-      title: '③ 서명 위조/손상 QR (CORRUPTED SIG)',
-      subtitle: '공식 주소 + 위조/손상된 타원 서명',
+      title: '③ 서명 위조 QR (FORGED SIG)',
+      subtitle: '공식 주소 + 위조된 64B 서명(해밍 부호화)',
       accent: '#c2410c',
       code: cases.corruptedSig,
     },
@@ -381,7 +381,7 @@ export function renderFourCasePrintSheet(
   ctx.fillStyle = '#64748b';
   ctx.font = '18px "Pretendard", "Malgun Gothic", sans-serif';
   ctx.fillText(
-    '촬영 팁: 인쇄 시 배율 100% 권장 · 스마트폰을 QR에서 12~20 cm 거리에 두고 초점이 맞은 상태에서 촬영하세요.',
+    '측정 안내: 인쇄 후 자로 실제 QR 한 변 길이(mm)와 촬영 거리(cm)를 측정해 실험 기록표에 직접 기입하세요.',
     70,
     H - 28
   );

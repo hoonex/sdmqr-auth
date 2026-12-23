@@ -56,18 +56,21 @@ export interface HammingModeInfo {
 export interface SdmqrEncodeOptions {
   url: string;
   privateKeyHex: string;
-  /** Optional alternate URL to sign instead of `url` (used to build Attack Case #2: URL Tampered + Reused Signature!) */
+  /** Optional alternate URL to sign instead of `url` (Attack Case #2: URL tampered, reused original signature) */
   signUrlOverride?: string;
   hammingMode?: HammingMode;
   qrEcc?: QrEccLevel;
   interleave?: boolean;
-  /** Corrupt N random bits of the coded signature stream (used to build Attack Case #3: Corrupted Signature!) */
-  corruptSignatureBits?: number;
+  /**
+   * Attack Case #3: replace the 64-byte Ed25519 signature with an invalid forged 64-byte payload
+   * BEFORE Hamming encoding so Hamming does not "repair" it back into a valid signature.
+   */
+  forgeInvalidSignature?: boolean;
   /** Override scenario tag for display/experiment logging */
   scenario?: AttackScenario;
-  /** Semi-major axis as fraction of cell size (default 0.52) */
+  /** Semi-major axis as fraction of cell size (default 0.54) */
   ellipseMajor?: number;
-  /** Semi-minor axis as fraction of cell size (default 0.24) */
+  /** Semi-minor axis as fraction of cell size (default 0.25) */
   ellipseMinor?: number;
 }
 
@@ -76,7 +79,7 @@ export interface SdmqrModuleCell {
   col: number;
   isDark: boolean;
   isFunction: boolean;
-  /** Bit encoded in ellipse orientation: 0 = '/' (+45 deg), 1 = '\' (-45 deg), -1 = none/function */
+  /** Bit encoded in ellipse orientation: 0 = '/' (-45 deg), 1 = '\' (+45 deg), -1 = none/function */
   orientationBit: -1 | 0 | 1;
   /** Index in the coded secondary channel bit stream (-1 if spare/padding or function) */
   streamIndex: number;
@@ -100,8 +103,6 @@ export interface SdmqrCode {
   prefixBits: number;
   payloadCodedBits: number;
   utilizationPct: number;
-  /** Recommended physical print width in mm at 0.65 mm/module (smartphone close-up sweet spot) */
-  recommendedPrintMm: number;
   ellipseMajor: number;
   ellipseMinor: number;
   /** Flat array of gridSize * gridSize */
@@ -118,6 +119,22 @@ export interface OrientationSample {
   /** Normalized central-moment orientation score r = 2*mu11/(mu20+mu02) in [-1, +1]; <0 = '/', >0 = '\' */
   score: number;
   confidence: number;
+}
+
+/** True raw bit error comparison against a known ground-truth SDMQR bit stream */
+export interface GroundTruthComparison {
+  comparedBits: number;
+  prefixBitErrors: number;
+  payloadBitErrors: number;
+  totalRawBitErrors: number;
+  rawBerPct: number;
+  blocksWith0Err: number;
+  blocksWith1Err: number;
+  blocksWith2PlusErr: number;
+  /** 1 where demodulated raw bit disagreed with ground-truth bit, 0 where it matched */
+  measuredErrorMask: Uint8Array;
+  /** Signed soft margin oriented to ground truth (>0 correct polarity, <0 flipped polarity) */
+  alignedMargins: Float32Array;
 }
 
 export interface VerifyResult {
@@ -137,6 +154,7 @@ export interface VerifyResult {
   keyIdMatched: boolean;
   prefixErrorsCorrected: number;
   hammingBlocksTotal: number;
+  /** Decoder-reported syndrome / copy-disagreement actions (NOT guaranteed to equal true raw bit errors!) */
   hammingErrorsCorrected: number;
   doubleErrorsDetected: number;
   meanOrientationConfidence: number;
@@ -145,6 +163,27 @@ export interface VerifyResult {
   corners?: [Point2D, Point2D, Point2D, Point2D];
   unwarpedImage?: RawImage;
   orientationSamples?: OrientationSample[];
+  /** Raw demodulated orientation bits across all dark data modules */
+  rawBits?: Uint8Array;
+  /** Raw signed orientation scores r in [-1, +1] across all dark data modules */
+  softScores?: Float32Array;
+}
+
+export interface SinglePhotoHammingReplayRow {
+  mode: HammingMode;
+  label: string;
+  shortLabel: string;
+  codeRatePct: number;
+  requiredBits: number;
+  qrVersion: number;
+  gridSize: number;
+  alignmentsTested: number;
+  successCount: number;
+  successRatePct: number;
+  avgTrueBitErrors: number;
+  avgDecoderReports: number;
+  avgDoubleErrorsDetected: number;
+  directCoverage: boolean;
 }
 
 export interface ExperimentLogEntry {
@@ -155,10 +194,20 @@ export interface ExperimentLogEntry {
   hammingMode: HammingMode;
   qrVersion: number;
   gridSize: number;
-  printMm: number;
+  /** User-measured actual printed QR width in mm (empty string if not measured) */
+  actualPrintMm: string;
+  /** User-measured capture distance in cm (empty string if not measured) */
+  captureDistanceCm: string;
+  /** Whether the user verified that a native phone QR camera read the URL */
+  nativeQrCameraResult: 'untested' | 'ok' | 'fail';
   status: VerifyStatus;
-  hammingErrorsCorrected: number;
+  /** Decoder-reported correction actions (may include miscorrections) */
+  decoderReportedCorrections: number;
   doubleErrorsDetected: number;
+  /** True raw bit errors compared against known ground truth (null if ground truth unavailable) */
+  trueRawBitErrors: number | null;
+  trueRawBitTotal: number | null;
+  trueRawBerPct: number | null;
   meanConfidence: number;
   decodeMs: number;
   note: string;

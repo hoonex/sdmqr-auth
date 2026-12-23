@@ -44,7 +44,12 @@ const SCENARIO_LIST: {
 }[] = [
   { id: 'normal', title: '정상 QR', sub: '공식 URL · 공식 키 서명', tone: 'is-ok' },
   { id: 'tampered_url', title: '주소 변조', sub: '피싱 URL · 기존 서명 재사용', tone: 'is-bad' },
-  { id: 'corrupted_sig', title: '서명 위조', sub: '공식 URL · 손상된 타원 서명', tone: 'is-warn' },
+  {
+    id: 'corrupted_sig',
+    title: '서명 위조',
+    sub: '공식 URL · 위조 64B 서명(해밍 부호화)',
+    tone: 'is-warn',
+  },
   { id: 'wrong_key', title: '다른 키 서명', sub: '공식 URL · 공격자 키 서명', tone: 'is-purple' },
 ];
 
@@ -118,7 +123,6 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
         }
         const privHex =
           scenario === 'wrong_key' ? attackerKey.privateKeyHex : officialKey.privateKeyHex;
-        const corruptBits = scenario === 'corrupted_sig' ? 120 : 0;
 
         const generated = await generateSdmqr({
           url,
@@ -127,7 +131,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
           hammingMode,
           qrEcc,
           interleave,
-          corruptSignatureBits: corruptBits,
+          forgeInvalidSignature: scenario === 'corrupted_sig',
           scenario,
         });
         if (!cancelled) setCode(generated);
@@ -153,7 +157,12 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
   ]);
 
   useEffect(() => {
-    if (!code || !canvasRef.current) return;
+    if (!canvasRef.current) return;
+    if (!code) {
+      const ctx = canvasRef.current.getContext('2d');
+      if (ctx) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+      return;
+    }
     renderSdmqrToCanvas(code, canvasRef.current, {
       targetPx: 840,
       quietCells: 4,
@@ -222,7 +231,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
 
   const handleDownloadFourCaseSheet = async () => {
     if (!authenticUrl.trim() || !phishingUrl.trim()) {
-      setError('4종 인쇄 시트를 만들려면 공식 URL과 피싱 URL을 모두 입력해주세요.');
+      setError('4종 인쇄 시트를 만들려면 공식 URL과 변조 URL을 모두 입력해주세요.');
       return;
     }
     setPrintingSheet(true);
@@ -342,7 +351,10 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                   </button>
                 </div>
               </div>
-              <div className="mono" style={{ fontSize: '0.74rem', wordBreak: 'break-all', color: '#4b5563' }}>
+              <div
+                className="mono"
+                style={{ fontSize: '0.74rem', wordBreak: 'break-all', color: '#4b5563' }}
+              >
                 {officialKey.publicKeyHex}
               </div>
             </div>
@@ -405,7 +417,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                   {plainSquare ? '일반 사각형 QR' : activeScenarioMeta?.title ?? 'SDMQR'}
                 </h2>
                 <p className="section-sub">
-                  기본 카메라는 URL만 읽고, 검증 탭은 타원 방향 서명까지 판독합니다.
+                  표준 ISO 기능 패턴 유지 (jsQR 판독 테스트 통과 · 실제 폰 기본 카메라 인식 여부는 직접 촬영해 기록하세요)
                 </p>
               </div>
               <button
@@ -474,20 +486,20 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               <>
                 <div className="metrics">
                   <div className="metric">
-                    <div className="metric-k">QR 크기</div>
+                    <div className="metric-k">QR 버전 · 격자</div>
                     <div className="metric-v mono">
-                      v{code.qrVersion} · {code.gridSize}×{code.gridSize}
+                      v{code.qrVersion} ({code.gridSize}×{code.gridSize})
                     </div>
                   </div>
                   <div className="metric">
-                    <div className="metric-k">권장 인쇄</div>
-                    <div className="metric-v mono">{code.recommendedPrintMm} mm</div>
-                  </div>
-                  <div className="metric">
-                    <div className="metric-k">타원 사용</div>
+                    <div className="metric-k">타원 사용 비트</div>
                     <div className="metric-v mono">
                       {code.usedEllipseBits}/{code.totalDataDarkModules}b
                     </div>
+                  </div>
+                  <div className="metric">
+                    <div className="metric-k">보조 채널 점유율</div>
+                    <div className="metric-v mono">{code.utilizationPct.toFixed(1)}%</div>
                   </div>
                   <div className="metric">
                     <div className="metric-k">KeyID</div>
@@ -507,7 +519,9 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
                     <span className="kv-val mono">{code.signedUrl}</span>
                   </div>
                   <div className="kv-row">
-                    <span className="kv-label">Ed25519</span>
+                    <span className="kv-label">
+                      {scenario === 'corrupted_sig' ? '위조 서명 (64B)' : 'Ed25519 서명'}
+                    </span>
                     <span className="kv-val mono">{code.signatureHex.slice(0, 32)}…</span>
                   </div>
                 </div>
@@ -542,13 +556,18 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
           <div className="lightbox-bar" onClick={(e) => e.stopPropagation()}>
             <div>
               <strong>
-                {activeScenarioMeta?.title} · {modeInfo.shortLabel} · v{code.qrVersion}
+                {activeScenarioMeta?.title} · {modeInfo.shortLabel} · v{code.qrVersion} (
+                {code.gridSize}×{code.gridSize})
               </strong>
               <div style={{ fontSize: '0.8rem', color: '#646e7f' }}>
-                스마트폰을 15~22 cm 거리에 두고 초점이 맞은 상태에서 촬영하세요
+                화면 QR 한 변 길이(mm)와 촬영 거리(cm)를 측정해 검증 후 기록표에 남겨보세요
               </div>
             </div>
-            <button type="button" className="btn btn-dark btn-sm" onClick={() => setLightboxOpen(false)}>
+            <button
+              type="button"
+              className="btn btn-dark btn-sm"
+              onClick={() => setLightboxOpen(false)}
+            >
               닫기
             </button>
           </div>

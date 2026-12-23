@@ -1,10 +1,10 @@
 /**
  * ISO/IEC 18004 QR Code Function-Pattern Masking & SDMQR Secondary Channel Framing.
  *
- * Ensures 100% compatibility with unmodified standard QR scanners (iOS Camera, Galaxy Camera, jsQR):
- *  - All ISO function patterns (3 finders, separators, alignment patterns, timing, format, version)
- *    remain standard solid squares.
- *  - Only non-function dark data/ECC modules are modulated into +-45 deg tilted ellipses!
+ * Preserves all ISO QR function patterns (3 finders, separators, alignment patterns, timing,
+ * format, version) as solid squares and modulates only non-function dark data/ECC modules
+ * into +-45 deg tilted ellipses. (Automated standard-decoder checks use jsQR; native smartphone
+ * camera compatibility should be verified experimentally on target devices.)
  */
 
 import QRCode from 'qrcode';

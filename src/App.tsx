@@ -6,11 +6,13 @@ import {
   type AttackScenario,
   type ExperimentLogEntry,
   type FourCaseVerificationRow,
+  type GroundTruthComparison,
   type HammingBenchmarkRow,
   type HammingMode,
   type KeyPairInfo,
   type QrEccLevel,
   type RawImage,
+  type SinglePhotoHammingReplayRow,
   type VerifyResult,
 } from './sdmqr';
 import { GenerateTab } from './components/GenerateTab';
@@ -20,7 +22,7 @@ import { ReportGuideTab } from './components/ReportGuideTab';
 
 type TabId = 'generate' | 'verify' | 'experiment' | 'guide';
 
-const LOGS_STORAGE_KEY = 'sdmqr_experiment_logs_v1';
+const LOGS_STORAGE_KEY = 'sdmqr_experiment_logs_v2';
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<TabId>('generate');
@@ -29,7 +31,7 @@ export const App: React.FC = () => {
   const [defaultOfficialPubHex, setDefaultOfficialPubHex] = useState('');
   const [trustedPublicKeyHex, setTrustedPublicKeyHex] = useState('');
 
-  // Persisted Generate tab settings across tab switches
+  // Persisted Generate settings
   const [scenario, setScenario] = useState<AttackScenario>('normal');
   const [authenticUrl, setAuthenticUrl] = useState(
     'https://school.example.kr/notice/verify?id=2026'
@@ -41,12 +43,14 @@ export const App: React.FC = () => {
   const [qrEcc, setQrEcc] = useState<QrEccLevel>('M');
   const [interleave, setInterleave] = useState(true);
 
-  // Persisted Verify tab state across tab switches
+  // Persisted Verify state
   const [verifyState, setVerifyState] = useState<PersistedVerifyState>({
     sourceType: 'photo',
     sourceLabel: '',
     lastRawImage: null,
     result: null,
+    groundTruth: null,
+    replayRows: null,
     logScenario: 'normal',
   });
 
@@ -57,7 +61,7 @@ export const App: React.FC = () => {
     seq: number;
   } | null>(null);
 
-  // Persisted Experiment Lab results across tab switches
+  // Persisted Experiment Lab state
   const [benchRows, setBenchRows] = useState<HammingBenchmarkRow[] | null>(null);
   const [fourRows, setFourRows] = useState<FourCaseVerificationRow[] | null>(null);
 
@@ -121,7 +125,13 @@ export const App: React.FC = () => {
     setIncomingImage(null);
   };
 
-  const handleUpdateVerify = (next: Partial<PersistedVerifyState> & { result?: VerifyResult | null }) => {
+  const handleUpdateVerify = (
+    next: Partial<PersistedVerifyState> & {
+      result?: VerifyResult | null;
+      groundTruth?: GroundTruthComparison | null;
+      replayRows?: SinglePhotoHammingReplayRow[] | null;
+    }
+  ) => {
     setVerifyState((prev) => ({ ...prev, ...next }));
   };
 
@@ -209,9 +219,13 @@ export const App: React.FC = () => {
 
         {tab === 'verify' && (
           <VerifyTab
+            officialKey={officialKey}
             trustedPublicKeyHex={trustedPublicKeyHex}
             setTrustedPublicKeyHex={setTrustedPublicKeyHex}
             defaultPublicKeyHex={defaultOfficialPubHex}
+            authenticUrl={authenticUrl}
+            defaultHammingMode={hammingMode}
+            defaultInterleave={interleave}
             incomingImage={incomingImage}
             onConsumeIncoming={handleConsumeIncoming}
             verifyState={verifyState}
@@ -227,6 +241,7 @@ export const App: React.FC = () => {
             authenticUrl={authenticUrl}
             phishingUrl={phishingUrl}
             hammingMode={hammingMode}
+            interleave={interleave}
             benchRows={benchRows}
             setBenchRows={setBenchRows}
             fourRows={fourRows}

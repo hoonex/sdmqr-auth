@@ -3,10 +3,12 @@ import jsQR from 'jsqr';
 import {
   bytesToBits,
   bitsToBytes,
+  compareVerifyResultWithGroundTruth,
   decodeSecded84Block,
   decodeSecondaryPrefix,
   encodeSecded84Block,
   encodeSecondaryPrefix,
+  evaluateAllHammingModesOnMeasuredErrors,
   generateFourAttackCases,
   generateSdmqr,
   getDefaultAttackerKeyPair,
@@ -34,7 +36,6 @@ describe('SDMQR Hamming & SECDED Error Correction', () => {
       expect(bitsToBytes(clean.bits, 64)).toEqual(rawBytes);
 
       if (mode.id !== 'none') {
-        // Flip 1 bit in the first position of every interleaved block (= 1 bit error per Hamming codeword!)
         const blockCount = Math.ceil(rawBits.length / mode.k);
         const noisy = new Uint8Array(coded);
         for (let b = 0; b < blockCount; b++) {
@@ -55,7 +56,6 @@ describe('SDMQR Hamming & SECDED Error Correction', () => {
     const data4 = new Uint8Array([1, 0, 1, 1]);
     const cw = encodeSecded84Block(data4);
 
-    // Every 1-bit flip is corrected
     for (let pos = 0; pos < 8; pos++) {
       const oneErr = new Uint8Array(cw);
       oneErr[pos] ^= 1;
@@ -65,7 +65,6 @@ describe('SDMQR Hamming & SECDED Error Correction', () => {
       expect(res.doubleErrorDetected).toBe(false);
     }
 
-    // Any 2-bit flip is detected
     const twoErr = new Uint8Array(cw);
     twoErr[1] ^= 1;
     twoErr[5] ^= 1;
@@ -81,7 +80,6 @@ describe('SDMQR Hamming & SECDED Error Correction', () => {
     });
     expect(prefix.length).toBe(48);
 
-    // Flip 4 bits in the first 4 interleaved positions (1 per SECDED block)
     const noisy = new Uint8Array(prefix);
     noisy[0] ^= 1;
     noisy[1] ^= 1;
@@ -99,45 +97,68 @@ describe('SDMQR Hamming & SECDED Error Correction', () => {
   });
 });
 
-describe('SDMQR End-to-End Standard Compatibility, Vision Unwarp & Qshing Verification', () => {
+describe('SDMQR Exhaustive 48-Case Attack Matrix, Ground-Truth BER & Replay', () => {
   const officialUrl = 'https://school.example.kr/notice/verify?id=2026';
   const phishingUrl = 'https://schoo1-phish.bad/login?id=2026';
 
-  it('maintains 100% unmodified jsQR compatibility and exact verification across all 6 Hamming modes', async () => {
+  it('verifies ALL 48 combinations (6 Hamming modes x 2 interleave x 4 attack scenarios) — forged sig NEVER passes!', async () => {
     const official = await getDefaultOfficialKeyPair();
+    const attacker = await getDefaultAttackerKeyPair();
 
     for (const mode of HAMMING_MODE_LIST) {
-      const code = await generateSdmqr({
-        url: officialUrl,
-        privateKeyHex: official.privateKeyHex,
-        hammingMode: mode.id,
-        qrEcc: 'M',
-      });
+      for (const interleave of [true, false]) {
+        const four = await generateFourAttackCases({
+          authenticUrl: officialUrl,
+          phishingUrl,
+          officialPrivateKeyHex: official.privateKeyHex,
+          attackerPrivateKeyHex: attacker.privateKeyHex,
+          hammingMode: mode.id,
+          interleave,
+        });
 
-      const img = renderSdmqrToRawImage(code, { cellPx: 14, quietCells: 4 });
+        // 1. Normal -> AUTHENTIC + jsQR reads URL
+        const normalImg = renderSdmqrToRawImage(four.normal, { cellPx: 12, quietCells: 4 });
+        expect(jsQR(normalImg.data, normalImg.width, normalImg.height)?.data).toBe(officialUrl);
+        const normalRes = await verifySdmqrImage(normalImg, official.publicKeyHex);
+        expect(normalRes.status).toBe('AUTHENTIC');
+        expect(normalRes.ok).toBe(true);
 
-      // 1. Standard unmodified jsQR must read the URL cleanly!
-      const standard = jsQR(img.data, img.width, img.height);
-      expect(standard?.data).toBe(officialUrl);
+        // 2. Tampered URL -> SIGNATURE_MISMATCH (NEVER AUTHENTIC)
+        const tamperedImg = renderSdmqrToRawImage(four.tamperedUrl, { cellPx: 12, quietCells: 4 });
+        const tamperedRes = await verifySdmqrImage(tamperedImg, official.publicKeyHex);
+        expect(tamperedRes.status).toBe('SIGNATURE_MISMATCH');
+        expect(tamperedRes.ok).toBe(false);
+        expect(tamperedRes.decodedUrl).toBe(phishingUrl);
 
-      // 2. Full SDMQR verifier must pass with exact matrix sync and AUTHENTIC status!
-      const verified = await verifySdmqrImage(img, official.publicKeyHex);
-      expect(verified.status).toBe('AUTHENTIC');
-      expect(verified.ok).toBe(true);
-      expect(verified.decodedUrl).toBe(officialUrl);
-      expect(verified.detectedHammingMode).toBe(mode.id);
-      expect(verified.usedExactMatrixSync).toBe(true);
-      expect(verified.meanOrientationConfidence).toBeGreaterThan(0.5);
+        // 3. Forged Signature -> SIGNATURE_MISMATCH across ALL 12 Hamming/interleave combinations!
+        const forgedImg = renderSdmqrToRawImage(four.corruptedSig, { cellPx: 12, quietCells: 4 });
+        const forgedRes = await verifySdmqrImage(forgedImg, official.publicKeyHex);
+        expect(forgedRes.status).toBe('SIGNATURE_MISMATCH');
+        expect(forgedRes.ok).toBe(false);
 
-      // 3. Vector SVG contains tilted ellipses
-      const svg = renderSdmqrToSVG(code);
-      expect(svg).toContain('<ellipse');
-      expect(svg).toContain('rotate(-45');
-      expect(svg).toContain('rotate(45');
+        // 4. Wrong Key -> UNTRUSTED_KEY
+        const wrongKeyImg = renderSdmqrToRawImage(four.wrongKey, { cellPx: 12, quietCells: 4 });
+        const wrongKeyRes = await verifySdmqrImage(wrongKeyImg, official.publicKeyHex);
+        expect(wrongKeyRes.status).toBe('UNTRUSTED_KEY');
+        expect(wrongKeyRes.ok).toBe(false);
+      }
     }
+  }, 45000);
+
+  it('produces valid vector SVG with tilted ellipses', async () => {
+    const official = await getDefaultOfficialKeyPair();
+    const code = await generateSdmqr({
+      url: officialUrl,
+      privateKeyHex: official.privateKeyHex,
+      hammingMode: 'hamming15_11',
+    });
+    const svg = renderSdmqrToSVG(code);
+    expect(svg).toContain('<ellipse');
+    expect(svg).toContain('rotate(-45');
+    expect(svg).toContain('rotate(45');
   });
 
-  it('verifies perspective-tilted, rotated (including 90 & 180 deg), blurred, and noisy phone photos', async () => {
+  it('verifies perspective-tilted, rotated (90 & 180 deg), blurred, and noisy phone photos', async () => {
     const official = await getDefaultOfficialKeyPair();
     const code = await generateSdmqr({
       url: officialUrl,
@@ -164,7 +185,55 @@ describe('SDMQR End-to-End Standard Compatibility, Vision Unwarp & Qshing Verifi
     }
   });
 
-  it('cleanly distinguishes all 4 Qshing Attack Cases + Ordinary Square QR (Activity #5)', async () => {
+  it('measures exact Ground-Truth raw bit errors and runs single-photo 6-mode Hamming replay', async () => {
+    const official = await getDefaultOfficialKeyPair();
+    const code = await generateSdmqr({
+      url: officialUrl,
+      privateKeyHex: official.privateKeyHex,
+      hammingMode: 'secded8_4',
+      interleave: true,
+    });
+    const cleanImg = renderSdmqrToRawImage(code, { cellPx: 14, quietCells: 4 });
+    const degraded = simulatePhonePhoto(cleanImg, {
+      perspectiveTilt: 0.035,
+      rotationDeg: 8,
+      blurSigma: 1.1,
+      noiseStd: 14,
+      shadowStrength: 0.18,
+      smudgeSpots: 6,
+      smudgeRadiusPx: 8,
+      seed: 901,
+    });
+
+    const res = await verifySdmqrImage(degraded, official.publicKeyHex);
+    expect(res.rawBits).toBeDefined();
+
+    const gt = await compareVerifyResultWithGroundTruth(res, official.privateKeyHex, {
+      url: officialUrl,
+      hammingMode: 'secded8_4',
+      interleave: true,
+    });
+    expect(gt).not.toBeNull();
+    if (gt) {
+      expect(gt.comparedBits).toBe(code.embeddedBits.length);
+      expect(gt.totalRawBitErrors).toBe(gt.prefixBitErrors + gt.payloadBitErrors);
+      expect(gt.blocksWith0Err + gt.blocksWith1Err + gt.blocksWith2PlusErr).toBe(128);
+
+      const replay = await evaluateAllHammingModesOnMeasuredErrors({
+        url: officialUrl,
+        privateKeyHex: official.privateKeyHex,
+        publicKeyHex: official.publicKeyHex,
+        measuredErrorMask: gt.measuredErrorMask,
+        alignedMargins: gt.alignedMargins,
+        interleave: true,
+        alignments: 20,
+      });
+      expect(replay.length).toBe(6);
+      expect(replay.every((r) => r.alignmentsTested === 20)).toBe(true);
+    }
+  });
+
+  it('cleanly distinguishes all 4 Attack Cases + Ordinary Square QR under optical simulation', async () => {
     const official = await getDefaultOfficialKeyPair();
     const attacker = await getDefaultAttackerKeyPair();
 
@@ -174,46 +243,20 @@ describe('SDMQR End-to-End Standard Compatibility, Vision Unwarp & Qshing Verifi
       officialPrivateKeyHex: official.privateKeyHex,
       officialPublicKeyHex: official.publicKeyHex,
       attackerPrivateKeyHex: attacker.privateKeyHex,
-      hammingMode: 'secded8_4',
+      hammingMode: 'hamming7_4',
+      interleave: false,
     });
 
     const byScenario = Object.fromEntries(rows.map((r) => [r.scenario, r]));
     expect(byScenario.normal.actualStatus).toBe('AUTHENTIC');
-    expect(byScenario.normal.passedTest).toBe(true);
-
     expect(byScenario.tampered_url.actualStatus).toBe('SIGNATURE_MISMATCH');
-    expect(byScenario.tampered_url.decodedUrl).toBe(phishingUrl);
-    expect(byScenario.tampered_url.passedTest).toBe(true);
-
-    expect(['SIGNATURE_MISMATCH', 'DECODE_ERROR']).toContain(byScenario.corrupted_sig.actualStatus);
-    expect(byScenario.corrupted_sig.passedTest).toBe(true);
-
+    expect(byScenario.corrupted_sig.actualStatus).toBe('SIGNATURE_MISMATCH');
     expect(byScenario.wrong_key.actualStatus).toBe('UNTRUSTED_KEY');
-    expect(byScenario.wrong_key.passedTest).toBe(true);
-
     expect(byScenario.plain_qr.actualStatus).toBe('NO_SECONDARY_CHANNEL');
-    expect(byScenario.plain_qr.passedTest).toBe(true);
+    expect(rows.every((r) => r.passedTest)).toBe(true);
   });
 
-  it('generateFourAttackCases produces distinct valid QR codes readable by standard jsQR', async () => {
-    const official = await getDefaultOfficialKeyPair();
-    const attacker = await getDefaultAttackerKeyPair();
-
-    const four = await generateFourAttackCases({
-      authenticUrl: officialUrl,
-      phishingUrl,
-      officialPrivateKeyHex: official.privateKeyHex,
-      attackerPrivateKeyHex: attacker.privateKeyHex,
-      hammingMode: 'hamming7_4',
-    });
-
-    expect(four.normal.url).toBe(officialUrl);
-    expect(four.tamperedUrl.url).toBe(phishingUrl);
-    expect(four.tamperedUrl.signedUrl).toBe(officialUrl);
-    expect(four.wrongKey.keyId).not.toBe(four.normal.keyId);
-  });
-
-  it('runs Activity #4 Hamming Comparison Benchmark cleanly across all 6 modes', async () => {
+  it('runs Hamming Comparison Simulation cleanly and measures true raw bit errors separately', async () => {
     const official = await getDefaultOfficialKeyPair();
     const rows = await runHammingComparisonBenchmark({
       url: officialUrl,
@@ -224,10 +267,9 @@ describe('SDMQR End-to-End Standard Compatibility, Vision Unwarp & Qshing Verifi
     });
 
     expect(rows.length).toBe(6);
-    // Stronger Hamming modes must require larger QR versions than Raw (none)
     const rawRow = rows.find((r) => r.mode === 'none')!;
     const repRow = rows.find((r) => r.mode === 'hamming7_4_rep2')!;
     expect(repRow.qrVersion).toBeGreaterThan(rawRow.qrVersion);
-    expect(repRow.printMm).toBeGreaterThan(rawRow.printMm);
+    expect(repRow.gridSize).toBeGreaterThan(rawRow.gridSize);
   }, 30000);
 });

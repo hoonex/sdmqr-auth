@@ -3,11 +3,13 @@
  *
  * Pipeline:
  *  1. Sign `signedUrl` (= `signUrlOverride ?? url`) using Ed25519 -> 64-byte (512-bit) signature.
+ *     (For Attack Case #3 `forgeInvalidSignature`, replace the 64-byte signature with an invalid
+ *      forged 64-byte payload BEFORE Hamming encoding so Hamming cannot restore a valid signature.)
  *  2. Build 48-bit SECDED(8,4)-protected secondary prefix (magic 0x5D, mode, interleave, keyId).
- *  3. Encode 512-bit signature using the selected Hamming / SECDED error-correction mode + interleaving.
+ *  3. Encode the 512-bit signature using the selected Hamming / SECDED mode + optional interleaving.
  *  4. Select the smallest ISO/IEC 18004 QR version whose non-function dark data modules fit all bits.
  *  5. Assign ellipse orientations: bit 0 -> '/' (-45 deg in screen coords), bit 1 -> '\' (+45 deg).
- *  6. Leave all ISO function patterns as solid black squares so unmodified standard QR scanners read the URL!
+ *  6. Keep all ISO function patterns as solid squares.
  */
 
 import { bytesToHex, signUrlEd25519 } from './crypto';
@@ -29,15 +31,22 @@ import type {
 export const DEFAULT_ELLIPSE_MAJOR = 0.54;
 export const DEFAULT_ELLIPSE_MINOR = 0.25;
 
-/** Recommended physical print width in mm at ~0.65 mm per QR module (smartphone close-range sweet spot) */
-export function estimateRecommendedPrintMm(gridSize: number): number {
-  return Math.round(gridSize * 0.65);
-}
-
 /** Deterministic pseudo-random filler bit for spare dark modules beyond the coded signature stream */
 function spareOrientationBit(row: number, col: number): 0 | 1 {
   const h = ((row * 73 + col * 137 + row * col * 19) ^ (row << 3)) & 1;
   return h === 1 ? 1 : 0;
+}
+
+/**
+ * Generates a deterministic invalid 64-byte forged signature (applied BEFORE Hamming encoding).
+ * Mutating all 64 bytes guarantees Ed25519 verification fails regardless of Hamming strength or interleaving.
+ */
+function forgeSignatureBytes(originalSig: Uint8Array): Uint8Array {
+  const forged = new Uint8Array(originalSig.length);
+  for (let i = 0; i < originalSig.length; i++) {
+    forged[i] = originalSig[i] ^ ((0xa5 + i * 37) & 0xff);
+  }
+  return forged;
 }
 
 export async function generateSdmqr(options: SdmqrEncodeOptions): Promise<SdmqrCode> {
@@ -56,12 +65,20 @@ export async function generateSdmqr(options: SdmqrEncodeOptions): Promise<SdmqrC
     options.scenario ??
     (options.signUrlOverride && options.signUrlOverride.trim() !== url
       ? 'tampered_url'
-      : options.corruptSignatureBits && options.corruptSignatureBits > 0
+      : options.forgeInvalidSignature
       ? 'corrupted_sig'
       : 'normal');
 
   // 1. Ed25519 digital signature over `signedUrl` (64 bytes = 512 bits)
-  const { signature, publicKey, keyId } = await signUrlEd25519(signedUrl, options.privateKeyHex);
+  const { signature: realSignature, publicKey, keyId } = await signUrlEd25519(
+    signedUrl,
+    options.privateKeyHex
+  );
+
+  // Attack Case #3: forge invalid 64-byte signature BEFORE Hamming encoding!
+  const signature = options.forgeInvalidSignature
+    ? forgeSignatureBytes(realSignature)
+    : realSignature;
 
   // 2. Self-describing 48-bit SECDED(8,4) prefix
   const prefixBits = encodeSecondaryPrefix({
@@ -70,19 +87,9 @@ export async function generateSdmqr(options: SdmqrEncodeOptions): Promise<SdmqrC
     keyId,
   });
 
-  // 3. Hamming-encoded 512-bit Ed25519 signature
+  // 3. Hamming-encoded 512-bit signature
   const rawSigBits = bytesToBits(signature);
   const codedPayloadBits = hammingEncodeBits(rawSigBits, hammingMode, interleave);
-
-  // Optional deterministic corruption for Attack Case #3 ("잘못된/위조된 서명을 넣은 QR")
-  if (options.corruptSignatureBits && options.corruptSignatureBits > 0) {
-    const flips = Math.min(options.corruptSignatureBits, codedPayloadBits.length);
-    const step = Math.max(1, Math.floor(codedPayloadBits.length / flips));
-    for (let i = 0; i < flips; i++) {
-      const idx = (i * step + 3) % codedPayloadBits.length;
-      codedPayloadBits[idx] ^= 1;
-    }
-  }
 
   // 4. Concatenate prefix + coded signature
   const embeddedBits = new Uint8Array(prefixBits.length + codedPayloadBits.length);
@@ -153,7 +160,6 @@ export async function generateSdmqr(options: SdmqrEncodeOptions): Promise<SdmqrC
     prefixBits: PREFIX_CODED_BITS,
     payloadCodedBits: codedPayloadBits.length,
     utilizationPct: (usedEllipseBits / Math.max(1, totalDataDarkModules)) * 100,
-    recommendedPrintMm: estimateRecommendedPrintMm(size),
     ellipseMajor,
     ellipseMinor,
     cells,
@@ -172,7 +178,7 @@ export interface FourAttackCasesResult {
  * Generates all 4 Qshing verification test QR codes required for Activity #5:
  *  1. 정상 QR (Official URL + Official Key Signature)
  *  2. 주소 변조 QR (Phishing URL + Reused Official Signature from Official URL)
- *  3. 서명 위조/손상 QR (Official URL + Corrupted Signature bits)
+ *  3. 서명 위조 QR (Official URL + Forged 64-byte invalid signature encoded with Hamming)
  *  4. 다른 키 서명 QR (Official URL + Valid Signature made by Attacker's Private Key)
  */
 export async function generateFourAttackCases(params: {
@@ -218,7 +224,7 @@ export async function generateFourAttackCases(params: {
       hammingMode,
       qrEcc,
       interleave,
-      corruptSignatureBits: 120,
+      forgeInvalidSignature: true,
       scenario: 'corrupted_sig',
     }),
     generateSdmqr({

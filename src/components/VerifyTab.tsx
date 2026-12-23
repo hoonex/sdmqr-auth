@@ -1,11 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  estimateRecommendedPrintMm,
+  compareVerifyResultWithGroundTruth,
+  evaluateAllHammingModesOnMeasuredErrors,
+  HAMMING_MODE_LIST,
   HAMMING_MODES,
   verifySdmqrImage,
   type AttackScenario,
   type ExperimentLogEntry,
+  type GroundTruthComparison,
+  type HammingMode,
+  type KeyPairInfo,
   type RawImage,
+  type SinglePhotoHammingReplayRow,
   type VerifyResult,
   type VerifyStatus,
 } from '../sdmqr';
@@ -15,13 +21,19 @@ export interface PersistedVerifyState {
   sourceLabel: string;
   lastRawImage: RawImage | null;
   result: VerifyResult | null;
+  groundTruth: GroundTruthComparison | null;
+  replayRows: SinglePhotoHammingReplayRow[] | null;
   logScenario: AttackScenario | 'unknown';
 }
 
 interface VerifyTabProps {
+  officialKey: KeyPairInfo;
   trustedPublicKeyHex: string;
   setTrustedPublicKeyHex: (v: string) => void;
   defaultPublicKeyHex: string;
+  authenticUrl: string;
+  defaultHammingMode: HammingMode;
+  defaultInterleave: boolean;
   incomingImage: {
     img: RawImage;
     label: string;
@@ -36,7 +48,6 @@ interface VerifyTabProps {
 
 const MAX_PHOTO_DIM = 3200;
 
-/** Decodes any JPEG/PNG/HEIC/WebP blob honoring EXIF rotation, with safe <img> fallback for iOS/Android Safari */
 async function blobToRawImage(blob: Blob): Promise<RawImage> {
   const drawScaled = (src: CanvasImageSource, origW: number, origH: number): RawImage => {
     const longest = Math.max(origW, origH);
@@ -87,30 +98,47 @@ async function blobToRawImage(blob: Blob): Promise<RawImage> {
 }
 
 const STATUS_KICKER: Record<VerifyStatus, string> = {
-  AUTHENTIC: 'AUTHENTIC · 정품 확인',
-  SIGNATURE_MISMATCH: 'QSHING ALERT · 서명 불일치',
-  UNTRUSTED_KEY: 'UNTRUSTED KEY · 미등록 키',
-  DECODE_ERROR: 'DECODE ERROR · 손상 검출',
-  NO_SECONDARY_CHANNEL: 'STANDARD QR · 보조 채널 없음',
-  QR_NOT_FOUND: 'NOT FOUND · 인식 실패',
+  AUTHENTIC: 'AUTHENTIC · 서명 일치',
+  SIGNATURE_MISMATCH: 'VERIFY FAILED · 가짜이거나 판독 오류',
+  UNTRUSTED_KEY: 'UNTRUSTED KEY · 다른 키 또는 프리픽스 오류',
+  DECODE_ERROR: 'DECODE ERROR · SECDED 2비트 오류 또는 손상',
+  NO_SECONDARY_CHANNEL: 'NO CHANNEL · 일반 QR 또는 초점 부족',
+  QR_NOT_FOUND: 'NOT FOUND · QR 미검출',
 };
 
 export const VerifyTab: React.FC<VerifyTabProps> = ({
+  officialKey,
   trustedPublicKeyHex,
   setTrustedPublicKeyHex,
   defaultPublicKeyHex,
+  authenticUrl,
+  defaultHammingMode,
+  defaultInterleave,
   incomingImage,
   onConsumeIncoming,
   verifyState,
   onUpdateVerify,
   onAddExperimentLog,
 }) => {
-  const { sourceType, sourceLabel, lastRawImage, result, logScenario } = verifyState;
+  const { sourceType, sourceLabel, lastRawImage, result, groundTruth, replayRows, logScenario } =
+    verifyState;
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [liveHint, setLiveHint] = useState<string>('QR을 사각형 안에 맞추세요');
   const [decoding, setDecoding] = useState(false);
+
+  // Manual ground-truth comparison override (works even when a blurry photo failed prefix decoding!)
+  const [gtModeOverride, setGtModeOverride] = useState<HammingMode>(defaultHammingMode);
+  const [gtInterleaveOverride, setGtInterleaveOverride] = useState<boolean>(defaultInterleave);
+  const [runningReplay, setRunningReplay] = useState(false);
+
+  // Manual real-world measurement fields for ExperimentLogEntry
+  const [actualPrintMm, setActualPrintMm] = useState('');
+  const [captureDistanceCm, setCaptureDistanceCm] = useState('');
+  const [nativeQrCameraResult, setNativeQrCameraResult] = useState<'untested' | 'ok' | 'fail'>(
+    'untested'
+  );
   const [logNote, setLogNote] = useState('');
   const [savedFeedback, setSavedFeedback] = useState(false);
 
@@ -120,6 +148,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
   const frameBusyRef = useRef(false);
   const epochRef = useRef(0);
   const trustedKeyRef = useRef(trustedPublicKeyHex);
+  const officialPrivRef = useRef(officialKey.privateKeyHex);
   const stableFailureRef = useRef<{ status: VerifyStatus | null; count: number }>({
     status: null,
     count: 0,
@@ -135,6 +164,10 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
   useEffect(() => {
     trustedKeyRef.current = trustedPublicKeyHex;
   }, [trustedPublicKeyHex]);
+
+  useEffect(() => {
+    officialPrivRef.current = officialKey.privateKeyHex;
+  }, [officialKey.privateKeyHex]);
 
   const stopCamera = useCallback(() => {
     if (scanTimerRef.current !== null) {
@@ -157,7 +190,19 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
     return () => stopCamera();
   }, [stopCamera]);
 
-  /** Runs a manual / deliberate verification (shutter, upload, paste, or direct test) — never dropped by live frames! */
+  /** Automatically computes true raw bit errors when the decoded QR matches our known official key & URL */
+  const computeAutoGroundTruth = useCallback(
+    async (res: VerifyResult): Promise<GroundTruthComparison | null> => {
+      if (!res.rawBits || !res.detectedHammingMode || !res.decodedUrl) return null;
+      if (trustedKeyRef.current.toLowerCase() !== officialKey.publicKeyHex.toLowerCase()) {
+        return null;
+      }
+      if (res.decodedUrl.trim() !== authenticUrl.trim()) return null;
+      return await compareVerifyResultWithGroundTruth(res, officialPrivRef.current);
+    },
+    [authenticUrl, officialKey.publicKeyHex]
+  );
+
   const runManualVerification = useCallback(
     async (
       img: RawImage,
@@ -172,11 +217,26 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
       try {
         const res = await verifySdmqrImage(img, trustedKeyRef.current);
         if (epochRef.current !== myEpoch) return;
+
+        // Only auto-compute ground truth for authentic/normal comparison (never mislabel forged/wrong-key attacks as bit errors)
+        const autoGt =
+          scenarioOverride && scenarioOverride !== 'normal'
+            ? null
+            : await computeAutoGroundTruth(res);
+
+        if (epochRef.current !== myEpoch) return;
+        if (res.detectedHammingMode) {
+          setGtModeOverride(res.detectedHammingMode);
+          setGtInterleaveOverride(res.detectedInterleave ?? true);
+        }
+
         onUpdateVerify({
           lastRawImage: img,
           sourceType: src,
           sourceLabel: label,
           result: res,
+          groundTruth: autoGt,
+          replayRows: null,
           ...(scenarioOverride ? { logScenario: scenarioOverride } : {}),
         });
       } catch (e) {
@@ -189,10 +249,9 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
         }
       }
     },
-    [onUpdateVerify, stopCamera]
+    [computeAutoGroundTruth, onUpdateVerify, stopCamera]
   );
 
-  // Consume incoming direct test from GenerateTab exactly once
   useEffect(() => {
     if (!incomingImage) return;
     const { img, label, scenario } = incomingImage;
@@ -200,7 +259,6 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
     void runManualVerification(img, 'simulation', `생성 탭 직접 테스트 · ${label}`, scenario);
   }, [incomingImage, onConsumeIncoming, runManualVerification]);
 
-  // Clipboard paste (Ctrl+V)
   useEffect(() => {
     const onPaste = async (e: ClipboardEvent) => {
       const items = e.clipboardData?.items;
@@ -224,7 +282,6 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
     return () => window.removeEventListener('paste', onPaste);
   }, [runManualVerification]);
 
-  // Draw the 3-stage Computer Vision pipeline canvases whenever result or image updates (including after tab revisit!)
   useEffect(() => {
     if (!result) return;
 
@@ -386,24 +443,24 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
 
           if (res.status === 'QR_NOT_FOUND') {
             stableFailureRef.current = { status: null, count: 0 };
-            setLiveHint('QR 찾는 중 · 12~20 cm 거리 권장');
+            setLiveHint('QR 찾는 중 · 초점을 맞춰주세요');
             return;
           }
 
-          // Authentic locks immediately!
           if (res.status === 'AUTHENTIC') {
             stopCamera();
+            const gt = await computeAutoGroundTruth(res);
             onUpdateVerify({
               lastRawImage: raw,
               sourceType: 'camera',
               sourceLabel: `실시간 카메라 (${w}×${h})`,
               result: res,
+              groundTruth: gt,
+              replayRows: null,
             });
             return;
           }
 
-          // For non-authentic outcomes (e.g. blurry autofocus transition), require 3 consistent frames
-          // before stopping so unfocused frames never falsely declare a real SDMQR as plain QR!
           const confPct = Math.round(res.meanOrientationConfidence * 100);
           if (stableFailureRef.current.status === res.status) {
             stableFailureRef.current.count += 1;
@@ -412,15 +469,18 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
           }
 
           const cnt = stableFailureRef.current.count;
-          setLiveHint(`초점·서명 확인 중 (${cnt}/3) · 타원 신뢰도 ${confPct}%`);
+          setLiveHint(`초점·서명 확인 중 (${cnt}/3) · 기울기 신호 ${confPct}%`);
 
           if (cnt >= 3) {
             stopCamera();
+            const gt = await computeAutoGroundTruth(res);
             onUpdateVerify({
               lastRawImage: raw,
               sourceType: 'camera',
               sourceLabel: `실시간 카메라 (${w}×${h})`,
               result: res,
+              groundTruth: gt,
+              replayRows: null,
             });
           }
         } finally {
@@ -429,7 +489,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
       }, 450);
     } catch (e) {
       setCameraError(
-        `${e instanceof Error ? e.message : String(e)} — 아래 '12MP 사진 촬영' 또는 '사진 업로드'를 이용하세요.`
+        `${e instanceof Error ? e.message : String(e)} — 아래 '12MP 사진 촬영' 또는 '파일 업로드'를 이용하세요.`
       );
     }
   };
@@ -490,9 +550,38 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
     }
   };
 
+  const handleManualGroundTruthCompare = async () => {
+    if (!result || !result.rawBits) return;
+    const gt = await compareVerifyResultWithGroundTruth(result, officialKey.privateKeyHex, {
+      url: (result.decodedUrl || authenticUrl).trim(),
+      hammingMode: gtModeOverride,
+      interleave: gtInterleaveOverride,
+    });
+    onUpdateVerify({ groundTruth: gt, replayRows: null });
+  };
+
+  const handleSinglePhotoReplay = async () => {
+    if (!result || !groundTruth) return;
+    setRunningReplay(true);
+    try {
+      const rows = await evaluateAllHammingModesOnMeasuredErrors({
+        url: (result.decodedUrl || authenticUrl).trim(),
+        privateKeyHex: officialKey.privateKeyHex,
+        publicKeyHex: officialKey.publicKeyHex,
+        measuredErrorMask: groundTruth.measuredErrorMask,
+        alignedMargins: groundTruth.alignedMargins,
+        interleave: gtInterleaveOverride,
+        alignments: 100,
+      });
+      onUpdateVerify({ replayRows: rows });
+    } finally {
+      setRunningReplay(false);
+    }
+  };
+
   const handleSaveLog = () => {
     if (!result || !result.gridSize) return;
-    const mode = result.detectedHammingMode ?? 'none';
+    const mode = result.detectedHammingMode ?? gtModeOverride;
     onAddExperimentLog({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       timestamp: new Date().toLocaleTimeString('ko-KR'),
@@ -501,13 +590,18 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
       hammingMode: mode,
       qrVersion: result.qrVersion ?? 0,
       gridSize: result.gridSize,
-      printMm: estimateRecommendedPrintMm(result.gridSize),
+      actualPrintMm: actualPrintMm.trim(),
+      captureDistanceCm: captureDistanceCm.trim(),
+      nativeQrCameraResult,
       status: result.status,
-      hammingErrorsCorrected: result.hammingErrorsCorrected,
+      decoderReportedCorrections: result.hammingErrorsCorrected,
       doubleErrorsDetected: result.doubleErrorsDetected,
+      trueRawBitErrors: groundTruth ? groundTruth.totalRawBitErrors : null,
+      trueRawBitTotal: groundTruth ? groundTruth.comparedBits : null,
+      trueRawBerPct: groundTruth ? groundTruth.rawBerPct : null,
       meanConfidence: Math.round(result.meanOrientationConfidence * 1000) / 10,
       decodeMs: Math.round(result.decodeMs),
-      note: logNote || sourceLabel,
+      note: logNote.trim() || sourceLabel,
     });
     setSavedFeedback(true);
     setTimeout(() => setSavedFeedback(false), 1600);
@@ -521,7 +615,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
           <div>
             <h2 className="section-title">카메라 · 사진 검증</h2>
             <p className="section-sub">
-              12~20 cm 근접 거리에서 초점을 맞춘 뒤 고화질 사진 촬영을 권장합니다.
+              실시간 카메라보다 고화질 사진 촬영(12MP)이 타원 기울기를 더 선명하게 읽습니다.
             </p>
           </div>
 
@@ -537,7 +631,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
             ) : (
               <div className="camera-idle">
                 <strong>촬영 또는 이미지 선택</strong>
-                <span>실시간 카메라를 켜거나 12MP 사진 촬영 · 파일 업로드 · Ctrl+V 붙여넣기</span>
+                <span>실시간 카메라 · 12MP 사진 촬영 · 파일 업로드 · Ctrl+V 붙여넣기</span>
               </div>
             )}
           </div>
@@ -629,7 +723,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
         </section>
       </div>
 
-      {/* Right: Verdict & 3-Stage Pipeline */}
+      {/* Right: Verdict, Ground-Truth Real BER, Single-Photo Replay, Log Form & Pipeline */}
       <div className="stack">
         {!result ? (
           <div className="empty-state">
@@ -659,6 +753,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
               )}
             </section>
 
+            {/* Report + Ground-Truth Real Bit Error + Single-Photo 6-Mode Replay */}
             <section className="surface stack">
               <div className="section-head">
                 <h3 className="section-title">판독 리포트</h3>
@@ -667,22 +762,22 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
 
               <div className="metrics">
                 <div className="metric">
-                  <div className="metric-k">해밍코드</div>
+                  <div className="metric-k">감지 해밍</div>
                   <div className="metric-v mono">
                     {result.detectedHammingMode
                       ? HAMMING_MODES[result.detectedHammingMode].shortLabel
-                      : '없음'}
+                      : '미검출'}
                   </div>
                 </div>
                 <div className="metric">
-                  <div className="metric-k">정정 오류</div>
+                  <div className="metric-k">디코더 보정 보고</div>
                   <div className="metric-v mono">
-                    {result.hammingErrorsCorrected}b
+                    {result.hammingErrorsCorrected}건
                     {result.doubleErrorsDetected > 0 ? ` · DED ${result.doubleErrorsDetected}` : ''}
                   </div>
                 </div>
                 <div className="metric">
-                  <div className="metric-k">타원 신뢰도</div>
+                  <div className="metric-k">평균 기울기 신호</div>
                   <div className="metric-v mono">
                     {(result.meanOrientationConfidence * 100).toFixed(1)}%
                   </div>
@@ -705,32 +800,221 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
                 {result.usedExactMatrixSync ? '정밀 격자 동기화' : '적응 이진화'}
               </div>
 
+              {/* Ground-Truth Real Bit Error Measurement */}
+              {result.rawBits && result.rawBits.length > 0 && (
+                <div className="well stack-sm">
+                  <div className="section-head">
+                    <div>
+                      <strong style={{ fontSize: '0.86rem' }}>
+                        정답 대조 · 실제 원시 비트 오류 (Ground-Truth BER)
+                      </strong>
+                      <div style={{ fontSize: '0.76rem', color: '#646e7f' }}>
+                        디코더 보고 수치가 아닌, 정답 QR 비트열과 칸 단위로 대조한 실제 오류 수입니다.
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="actions">
+                    <select
+                      className="select"
+                      style={{ width: 'auto', padding: '6px 10px', fontSize: '0.8rem', background: '#ffffff' }}
+                      value={gtModeOverride}
+                      onChange={(e) => setGtModeOverride(e.target.value as HammingMode)}
+                    >
+                      {HAMMING_MODE_LIST.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          정답 기준: {m.shortLabel}
+                        </option>
+                      ))}
+                    </select>
+                    <label className="check-opt" style={{ fontSize: '0.8rem' }}>
+                      <input
+                        type="checkbox"
+                        checked={gtInterleaveOverride}
+                        onChange={(e) => setGtInterleaveOverride(e.target.checked)}
+                      />
+                      인터리빙
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ background: '#ffffff' }}
+                      onClick={handleManualGroundTruthCompare}
+                    >
+                      정답 대조 계산
+                    </button>
+                  </div>
+
+                  {groundTruth ? (
+                    <div className="stack-sm">
+                      <div className="metrics">
+                        <div className="metric" style={{ background: '#ffffff' }}>
+                          <div className="metric-k">실제 원시 오류</div>
+                          <div className="metric-v mono">
+                            {groundTruth.totalRawBitErrors}/{groundTruth.comparedBits}b
+                          </div>
+                        </div>
+                        <div className="metric" style={{ background: '#ffffff' }}>
+                          <div className="metric-k">실측 BER</div>
+                          <div className="metric-v mono">{groundTruth.rawBerPct}%</div>
+                        </div>
+                        <div className="metric" style={{ background: '#ffffff' }}>
+                          <div className="metric-k">프리픽스 / 페이로드</div>
+                          <div className="metric-v mono">
+                            {groundTruth.prefixBitErrors}b / {groundTruth.payloadBitErrors}b
+                          </div>
+                        </div>
+                        <div className="metric" style={{ background: '#ffffff' }}>
+                          <div className="metric-k">블록 오류 (0/1/2+)</div>
+                          <div className="metric-v mono">
+                            {groundTruth.blocksWith0Err}/{groundTruth.blocksWith1Err}/
+                            {groundTruth.blocksWith2PlusErr}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="actions">
+                        <button
+                          type="button"
+                          className="btn btn-dark btn-sm"
+                          onClick={handleSinglePhotoReplay}
+                          disabled={runningReplay}
+                        >
+                          {runningReplay
+                            ? '6종 재현 중...'
+                            : '이 사진의 실측 오류로 6종 해밍 비교'}
+                        </button>
+                      </div>
+
+                      {replayRows && replayRows.length > 0 && (
+                        <div className="table-scroll" style={{ background: '#e7ebf0' }}>
+                          <table className="data-table">
+                            <thead>
+                              <tr>
+                                <th>해밍코드</th>
+                                <th>필요 QR</th>
+                                <th>실측 오류 평균</th>
+                                <th>성공률 (100정렬)</th>
+                                <th>범위</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {replayRows.map((r) => (
+                                <tr key={r.mode}>
+                                  <td>
+                                    <strong>{r.shortLabel}</strong>
+                                  </td>
+                                  <td className="mono">
+                                    v{r.qrVersion} ({r.gridSize}×{r.gridSize})
+                                  </td>
+                                  <td className="mono">{r.avgTrueBitErrors}b</td>
+                                  <td>
+                                    <strong className="mono">
+                                      {r.successRatePct}% ({r.successCount}/{r.alignmentsTested})
+                                    </strong>
+                                  </td>
+                                  <td style={{ fontSize: '0.74rem', color: '#646e7f' }}>
+                                    {r.directCoverage ? '직접 포함' : '순환 샘플'}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: '0.78rem', color: '#646e7f' }}>
+                      위조·다른 키 QR이거나 URL/키가 다르면 자동 대조를 생략합니다. 정상 QR을 흐리게 찍어 실패한 경우에는 위 ‘정답 대조 계산’을 눌러 실제 오류 비트 수를 측정할 수 있습니다.
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Manual Experimental Measurement Log Entry */}
               {result.gridSize && (
-                <div className="actions">
-                  <select
-                    className="select"
-                    style={{ width: 'auto', padding: '7px 10px', fontSize: '0.82rem' }}
-                    value={logScenario}
-                    onChange={(e) =>
-                      onUpdateVerify({ logScenario: e.target.value as AttackScenario | 'unknown' })
-                    }
-                  >
-                    <option value="normal">정상 QR</option>
-                    <option value="tampered_url">주소 변조</option>
-                    <option value="corrupted_sig">서명 위조</option>
-                    <option value="wrong_key">다른 키</option>
-                    <option value="unknown">일반 QR / 기타</option>
-                  </select>
-                  <input
-                    className="input"
-                    style={{ flex: 1, minWidth: 130, padding: '7px 10px', fontSize: '0.82rem' }}
-                    value={logNote}
-                    onChange={(e) => setLogNote(e.target.value)}
-                    placeholder="메모 (예: 15cm, A4 인쇄)"
-                  />
-                  <button type="button" className="btn btn-dark btn-sm" onClick={handleSaveLog}>
-                    {savedFeedback ? '저장됨' : '기록 추가'}
-                  </button>
+                <div className="well stack-sm">
+                  <strong style={{ fontSize: '0.84rem' }}>실측 실험 기록표에 저장</strong>
+                  <div className="choice-grid-2">
+                    <div className="field">
+                      <span className="field-head">실제 인쇄 크기 (mm · 자로 측정)</span>
+                      <input
+                        className="input mono"
+                        style={{ background: '#ffffff', padding: '7px 10px', fontSize: '0.82rem' }}
+                        value={actualPrintMm}
+                        onChange={(e) => setActualPrintMm(e.target.value)}
+                        placeholder="예: 40 (미측정 시 공란)"
+                      />
+                    </div>
+                    <div className="field">
+                      <span className="field-head">촬영 거리 (cm)</span>
+                      <input
+                        className="input mono"
+                        style={{ background: '#ffffff', padding: '7px 10px', fontSize: '0.82rem' }}
+                        value={captureDistanceCm}
+                        onChange={(e) => setCaptureDistanceCm(e.target.value)}
+                        placeholder="예: 15"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="actions">
+                    <select
+                      className="select"
+                      style={{
+                        width: 'auto',
+                        background: '#ffffff',
+                        padding: '7px 10px',
+                        fontSize: '0.8rem',
+                      }}
+                      value={logScenario}
+                      onChange={(e) =>
+                        onUpdateVerify({ logScenario: e.target.value as AttackScenario | 'unknown' })
+                      }
+                    >
+                      <option value="normal">정상 QR</option>
+                      <option value="tampered_url">주소 변조</option>
+                      <option value="corrupted_sig">서명 위조</option>
+                      <option value="wrong_key">다른 키</option>
+                      <option value="unknown">일반 QR / 기타</option>
+                    </select>
+
+                    <select
+                      className="select"
+                      style={{
+                        width: 'auto',
+                        background: '#ffffff',
+                        padding: '7px 10px',
+                        fontSize: '0.8rem',
+                      }}
+                      value={nativeQrCameraResult}
+                      onChange={(e) =>
+                        setNativeQrCameraResult(e.target.value as 'untested' | 'ok' | 'fail')
+                      }
+                    >
+                      <option value="untested">기본 카메라: 미확인</option>
+                      <option value="ok">기본 카메라: URL 인식 성공</option>
+                      <option value="fail">기본 카메라: 인식 실패</option>
+                    </select>
+
+                    <input
+                      className="input"
+                      style={{
+                        flex: 1,
+                        minWidth: 120,
+                        background: '#ffffff',
+                        padding: '7px 10px',
+                        fontSize: '0.8rem',
+                      }}
+                      value={logNote}
+                      onChange={(e) => setLogNote(e.target.value)}
+                      placeholder="메모 (기종, 조명 등)"
+                    />
+
+                    <button type="button" className="btn btn-dark btn-sm" onClick={handleSaveLog}>
+                      {savedFeedback ? '저장됨' : '기록 추가'}
+                    </button>
+                  </div>
                 </div>
               )}
             </section>
@@ -739,7 +1023,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
               <section className="surface stack">
                 <div>
                   <h3 className="section-title">전처리 · 투시 보정 · 타원 방향 맵</h3>
-                  <p className="section-sub">파랑 0(/) · 주황 1(\) · 진할수록 기울기 신뢰도가 높습니다.</p>
+                  <p className="section-sub">파랑 0(/) · 주황 1(\) · 진할수록 기울기 신호가 강합니다.</p>
                 </div>
                 <div className="pipe-grid">
                   <div className="pipe-item">
