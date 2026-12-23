@@ -99,12 +99,22 @@ export const App: React.FC = () => {
     const fresh = await generateRandomKeyPair('새 공식 기관 키');
     setOfficialKey(fresh);
     setTrustedPublicKeyHex(fresh.publicKeyHex);
+    setVerifyState((prev) => ({ ...prev, result: null, groundTruth: null, replayRows: null }));
   };
 
   const handleResetDefaultKeys = async () => {
     const off = await getDefaultOfficialKeyPair();
     setOfficialKey(off);
     setTrustedPublicKeyHex(off.publicKeyHex);
+    setVerifyState((prev) => ({ ...prev, result: null, groundTruth: null, replayRows: null }));
+  };
+
+  const handleTrustedPublicKeyChange = (value: string) => {
+    setTrustedPublicKeyHex(value);
+    // A verdict is only meaningful for the key that was used to produce it.
+    // Clear it while the trust anchor is being edited so an old AUTHENTIC result
+    // cannot be mistaken for a result under the new key.
+    setVerifyState((prev) => ({ ...prev, result: null, groundTruth: null, replayRows: null }));
   };
 
   const handleSendToVerifier = (
@@ -151,6 +161,8 @@ export const App: React.FC = () => {
     );
   }
 
+  const measuredLogCount = logs.filter((entry) => entry.source !== 'simulation').length;
+
   return (
     <div className="app-shell">
       <header className="top-nav">
@@ -165,6 +177,7 @@ export const App: React.FC = () => {
               type="button"
               className={`seg-btn ${tab === 'generate' ? 'active' : ''}`}
               onClick={() => setTab('generate')}
+              aria-current={tab === 'generate' ? 'page' : undefined}
             >
               생성
             </button>
@@ -172,6 +185,7 @@ export const App: React.FC = () => {
               type="button"
               className={`seg-btn ${tab === 'verify' ? 'active' : ''}`}
               onClick={() => setTab('verify')}
+              aria-current={tab === 'verify' ? 'page' : undefined}
             >
               검증
             </button>
@@ -179,14 +193,16 @@ export const App: React.FC = () => {
               type="button"
               className={`seg-btn ${tab === 'experiment' ? 'active' : ''}`}
               onClick={() => setTab('experiment')}
+              aria-current={tab === 'experiment' ? 'page' : undefined}
             >
               실험
-              {logs.length > 0 && <span className="seg-count">{logs.length}</span>}
+              {measuredLogCount > 0 && <span className="seg-count">{measuredLogCount}</span>}
             </button>
             <button
               type="button"
               className={`seg-btn ${tab === 'guide' ? 'active' : ''}`}
               onClick={() => setTab('guide')}
+              aria-current={tab === 'guide' ? 'page' : undefined}
             >
               원리·역할
             </button>
@@ -221,7 +237,7 @@ export const App: React.FC = () => {
           <VerifyTab
             officialKey={officialKey}
             trustedPublicKeyHex={trustedPublicKeyHex}
-            setTrustedPublicKeyHex={setTrustedPublicKeyHex}
+            setTrustedPublicKeyHex={handleTrustedPublicKeyChange}
             defaultPublicKeyHex={defaultOfficialPubHex}
             authenticUrl={authenticUrl}
             defaultHammingMode={hammingMode}

@@ -312,6 +312,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               </div>
               <input
                 className="input mono"
+                  aria-label="공식 URL"
                 value={authenticUrl}
                 onChange={(e) => setAuthenticUrl(e.target.value)}
                 placeholder="https://school.example.kr/notice/verify?id=2026"
@@ -325,6 +326,7 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
               </div>
               <input
                 className="input mono"
+                  aria-label="변조(피싱) URL"
                 value={phishingUrl}
                 onChange={(e) => setPhishingUrl(e.target.value)}
                 placeholder="https://schoo1-phish.bad/login?id=2026"
@@ -438,7 +440,12 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
 
             <div className="qr-stage">
               <div className="qr-paper">
-                <canvas ref={canvasRef} className="qr-canvas" />
+                <canvas
+                  ref={canvasRef}
+                  className="qr-canvas"
+                  role="img"
+                  aria-label="생성된 SDMQR 미리보기"
+                />
               </div>
 
               <div className="options-row">
@@ -572,7 +579,12 @@ export const GenerateTab: React.FC<GenerateTabProps> = ({
             </button>
           </div>
           <div className="lightbox-paper" onClick={(e) => e.stopPropagation()}>
-            <canvas ref={lightboxCanvasRef} className="lightbox-canvas" />
+            <canvas
+              ref={lightboxCanvasRef}
+              className="lightbox-canvas"
+              role="img"
+              aria-label="확대된 SDMQR 미리보기"
+            />
           </div>
         </div>
       )}

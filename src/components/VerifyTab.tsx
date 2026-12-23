@@ -101,7 +101,7 @@ const STATUS_KICKER: Record<VerifyStatus, string> = {
   AUTHENTIC: 'AUTHENTIC · 서명 일치',
   SIGNATURE_MISMATCH: 'VERIFY FAILED · 가짜이거나 판독 오류',
   UNTRUSTED_KEY: 'UNTRUSTED KEY · 다른 키 또는 프리픽스 오류',
-  DECODE_ERROR: 'DECODE ERROR · SECDED 2비트 오류 또는 손상',
+  DECODE_ERROR: 'DECODE ERROR · 보조 채널 판독 실패',
   NO_SECONDARY_CHANNEL: 'NO CHANNEL · 일반 QR 또는 초점 부족',
   QR_NOT_FOUND: 'NOT FOUND · QR 미검출',
 };
@@ -161,6 +161,14 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
   const unwarpCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const orientCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const resetMeasurementForm = () => {
+    setActualPrintMm('');
+    setCaptureDistanceCm('');
+    setNativeQrCameraResult('untested');
+    setLogNote('');
+    setSavedFeedback(false);
+  };
+
   useEffect(() => {
     trustedKeyRef.current = trustedPublicKeyHex;
   }, [trustedPublicKeyHex]);
@@ -212,6 +220,13 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
     ) => {
       stopCamera();
       const myEpoch = ++epochRef.current;
+      resetMeasurementForm();
+      onUpdateVerify({
+        result: null,
+        groundTruth: null,
+        replayRows: null,
+        logScenario: scenarioOverride ?? 'unknown',
+      });
       setCameraError(null);
       setDecoding(true);
       try {
@@ -237,7 +252,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
           result: res,
           groundTruth: autoGt,
           replayRows: null,
-          ...(scenarioOverride ? { logScenario: scenarioOverride } : {}),
+          logScenario: scenarioOverride ?? 'unknown',
         });
       } catch (e) {
         if (epochRef.current === myEpoch) {
@@ -382,17 +397,21 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
   }, [result, lastRawImage]);
 
   const startCamera = async () => {
+    resetMeasurementForm();
+    onUpdateVerify({ result: null, groundTruth: null, replayRows: null, logScenario: 'unknown' });
     setCameraError(null);
     setLiveHint('카메라 초기화 중...');
     stableFailureRef.current = { status: null, count: 0 };
     const sessionEpoch = ++epochRef.current;
+    let pendingStream: MediaStream | null = null;
 
     try {
+      stopCamera();
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('이 브라우저는 실시간 카메라 API를 지원하지 않습니다.');
       }
 
-      const stream = await navigator.mediaDevices.getUserMedia({
+      pendingStream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
           width: { ideal: 1920 },
@@ -401,7 +420,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
         audio: false,
       });
 
-      const track = stream.getVideoTracks()[0];
+      const track = pendingStream.getVideoTracks()[0];
       if (track && 'applyConstraints' in track) {
         try {
           await track.applyConstraints({
@@ -412,9 +431,9 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
         }
       }
 
-      streamRef.current = stream;
+      streamRef.current = pendingStream;
       if (videoRef.current) {
-        videoRef.current.srcObject = stream;
+        videoRef.current.srcObject = pendingStream;
         await videoRef.current.play();
       }
       setCameraActive(true);
@@ -483,13 +502,19 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
               replayRows: null,
             });
           }
+        } catch (e) {
+          if (epochRef.current === sessionEpoch) {
+            setLiveHint(`프레임 분석 실패 · ${e instanceof Error ? e.message : '다시 시도하세요'}`);
+          }
         } finally {
           frameBusyRef.current = false;
         }
       }, 450);
     } catch (e) {
+      pendingStream?.getTracks().forEach((t) => t.stop());
+      if (streamRef.current === pendingStream) stopCamera();
       setCameraError(
-        `${e instanceof Error ? e.message : String(e)} — 아래 '12MP 사진 촬영' 또는 '파일 업로드'를 이용하세요.`
+        `${e instanceof Error ? e.message : String(e)} — 아래 '고화질 사진 촬영' 또는 '파일 업로드'를 이용하세요.`
       );
     }
   };
@@ -552,12 +577,16 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
 
   const handleManualGroundTruthCompare = async () => {
     if (!result || !result.rawBits) return;
-    const gt = await compareVerifyResultWithGroundTruth(result, officialKey.privateKeyHex, {
-      url: (result.decodedUrl || authenticUrl).trim(),
-      hammingMode: gtModeOverride,
-      interleave: gtInterleaveOverride,
-    });
-    onUpdateVerify({ groundTruth: gt, replayRows: null });
+    try {
+      const gt = await compareVerifyResultWithGroundTruth(result, officialKey.privateKeyHex, {
+        url: (result.decodedUrl || authenticUrl).trim(),
+        hammingMode: gtModeOverride,
+        interleave: gtInterleaveOverride,
+      });
+      onUpdateVerify({ groundTruth: gt, replayRows: null });
+    } catch (e) {
+      setCameraError(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleSinglePhotoReplay = async () => {
@@ -574,6 +603,8 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
         alignments: 100,
       });
       onUpdateVerify({ replayRows: rows });
+    } catch (e) {
+      setCameraError(e instanceof Error ? e.message : String(e));
     } finally {
       setRunningReplay(false);
     }
@@ -582,17 +613,25 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
   const handleSaveLog = () => {
     if (!result || !result.gridSize) return;
     const mode = result.detectedHammingMode ?? gtModeOverride;
+    const isSimulation = sourceType === 'simulation';
     onAddExperimentLog({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      timestamp: new Date().toLocaleTimeString('ko-KR'),
+      timestamp: new Date().toLocaleString('ko-KR', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      }),
       source: sourceType,
       scenario: logScenario,
       hammingMode: mode,
       qrVersion: result.qrVersion ?? 0,
       gridSize: result.gridSize,
-      actualPrintMm: actualPrintMm.trim(),
-      captureDistanceCm: captureDistanceCm.trim(),
-      nativeQrCameraResult,
+      actualPrintMm: isSimulation ? '' : actualPrintMm.trim(),
+      captureDistanceCm: isSimulation ? '' : captureDistanceCm.trim(),
+      nativeQrCameraResult: isSimulation ? 'untested' : nativeQrCameraResult,
       status: result.status,
       decoderReportedCorrections: result.hammingErrorsCorrected,
       doubleErrorsDetected: result.doubleErrorsDetected,
@@ -615,12 +654,19 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
           <div>
             <h2 className="section-title">카메라 · 사진 검증</h2>
             <p className="section-sub">
-              실시간 카메라보다 고화질 사진 촬영(12MP)이 타원 기울기를 더 선명하게 읽습니다.
+              실시간 카메라보다 고화질 사진 촬영이 타원 기울기를 더 선명하게 읽을 수 있습니다.
             </p>
           </div>
 
           <div className="camera-box">
-            <video ref={videoRef} className="camera-video" autoPlay playsInline muted />
+            <video
+              ref={videoRef}
+              className="camera-video"
+              autoPlay
+              playsInline
+              muted
+              aria-label="스마트폰 카메라 미리보기"
+            />
             {cameraActive ? (
               <>
                 <div className="camera-guide">
@@ -631,7 +677,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
             ) : (
               <div className="camera-idle">
                 <strong>촬영 또는 이미지 선택</strong>
-                <span>실시간 카메라 · 12MP 사진 촬영 · 파일 업로드 · Ctrl+V 붙여넣기</span>
+                <span>실시간 카메라 · 고화질 사진 촬영 · 파일 업로드 · Ctrl+V 붙여넣기</span>
               </div>
             )}
           </div>
@@ -659,7 +705,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
               onClick={handleHighResShutter}
               disabled={decoding}
             >
-              {decoding ? '분석 중...' : cameraActive ? '지금 고화질 셔터' : '12MP 사진 촬영'}
+              {decoding ? '분석 중...' : cameraActive ? '지금 고화질 셔터' : '고화질 사진 촬영'}
             </button>
 
             <button
@@ -701,8 +747,12 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
                 기본 키 복원
               </button>
             </div>
+            <div style={{ fontSize: '0.76rem', color: '#646e7f' }}>
+              이 키가 진위 판정의 기준입니다. 키를 바꾸면 이전 판정 결과를 지우고 다시 확인합니다.
+            </div>
             <textarea
               className="textarea mono"
+              aria-label="신뢰 공개키"
               value={trustedPublicKeyHex}
               onChange={(e) => setTrustedPublicKeyHex(e.target.value.trim())}
               style={{ fontSize: '0.76rem' }}
@@ -817,6 +867,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
                   <div className="actions">
                     <select
                       className="select"
+                      aria-label="정답 대조용 해밍코드"
                       style={{ width: 'auto', padding: '6px 10px', fontSize: '0.8rem', background: '#ffffff' }}
                       value={gtModeOverride}
                       onChange={(e) => setGtModeOverride(e.target.value as HammingMode)}
@@ -934,26 +985,37 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
               {/* Manual Experimental Measurement Log Entry */}
               {result.gridSize && (
                 <div className="well stack-sm">
-                  <strong style={{ fontSize: '0.84rem' }}>실측 실험 기록표에 저장</strong>
+                  <strong style={{ fontSize: '0.84rem' }}>
+                    {sourceType === 'simulation' ? '검증 로그에 저장 (생성기 내부 검사)' : '실측 실험 기록표에 저장'}
+                  </strong>
+                  <div style={{ fontSize: '0.76rem', color: '#646e7f' }}>
+                    {sourceType === 'simulation'
+                      ? '생성 탭에서 만든 합성 이미지는 스마트폰 실측 자료와 분리해 저장합니다. 인쇄 크기와 기본 카메라 판정은 기록하지 않습니다.'
+                      : '실제 출력물이나 스마트폰 사진만 인쇄 크기·촬영 거리와 함께 기록하세요.'}
+                  </div>
                   <div className="choice-grid-2">
                     <div className="field">
                       <span className="field-head">실제 인쇄 크기 (mm · 자로 측정)</span>
                       <input
                         className="input mono"
+                        aria-label="실제 인쇄 크기(mm)"
                         style={{ background: '#ffffff', padding: '7px 10px', fontSize: '0.82rem' }}
                         value={actualPrintMm}
                         onChange={(e) => setActualPrintMm(e.target.value)}
-                        placeholder="예: 40 (미측정 시 공란)"
+                        placeholder={sourceType === 'simulation' ? '시뮬레이션에서는 사용 안 함' : '예: 40 (미측정 시 공란)'}
+                        disabled={sourceType === 'simulation'}
                       />
                     </div>
                     <div className="field">
                       <span className="field-head">촬영 거리 (cm)</span>
                       <input
                         className="input mono"
+                        aria-label="촬영 거리(cm)"
                         style={{ background: '#ffffff', padding: '7px 10px', fontSize: '0.82rem' }}
                         value={captureDistanceCm}
                         onChange={(e) => setCaptureDistanceCm(e.target.value)}
-                        placeholder="예: 15"
+                        placeholder={sourceType === 'simulation' ? '시뮬레이션에서는 사용 안 함' : '예: 15'}
+                        disabled={sourceType === 'simulation'}
                       />
                     </div>
                   </div>
@@ -961,6 +1023,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
                   <div className="actions">
                     <select
                       className="select"
+                      aria-label="실험 시나리오"
                       style={{
                         width: 'auto',
                         background: '#ffffff',
@@ -981,6 +1044,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
 
                     <select
                       className="select"
+                      aria-label="기본 카메라 QR 인식 여부"
                       style={{
                         width: 'auto',
                         background: '#ffffff',
@@ -991,6 +1055,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
                       onChange={(e) =>
                         setNativeQrCameraResult(e.target.value as 'untested' | 'ok' | 'fail')
                       }
+                      disabled={sourceType === 'simulation'}
                     >
                       <option value="untested">기본 카메라: 미확인</option>
                       <option value="ok">기본 카메라: URL 인식 성공</option>
@@ -999,6 +1064,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
 
                     <input
                       className="input"
+                      aria-label="실험 메모"
                       style={{
                         flex: 1,
                         minWidth: 120,
@@ -1028,15 +1094,30 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
                 <div className="pipe-grid">
                   <div className="pipe-item">
                     <span className="pipe-label">1. 검출 4기준점</span>
-                    <canvas ref={origCanvasRef} className="pipe-canvas" />
+                    <canvas
+                      ref={origCanvasRef}
+                      className="pipe-canvas"
+                      role="img"
+                      aria-label="QR 기준점 검출 결과"
+                    />
                   </div>
                   <div className="pipe-item">
                     <span className="pipe-label">2. 호모그래피 정면화</span>
-                    <canvas ref={unwarpCanvasRef} className="pipe-canvas" />
+                    <canvas
+                      ref={unwarpCanvasRef}
+                      className="pipe-canvas"
+                      role="img"
+                      aria-label="호모그래피 투시 보정 결과"
+                    />
                   </div>
                   <div className="pipe-item">
                     <span className="pipe-label">3. 2차 모멘트 복조</span>
-                    <canvas ref={orientCanvasRef} className="pipe-canvas" />
+                    <canvas
+                      ref={orientCanvasRef}
+                      className="pipe-canvas"
+                      role="img"
+                      aria-label="타원 방향 복조 결과"
+                    />
                   </div>
                 </div>
               </section>

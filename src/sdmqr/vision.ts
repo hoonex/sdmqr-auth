@@ -200,11 +200,11 @@ function boxDenoiseCopy(img: RawImage, radius: number): RawImage {
   return { data: out, width: w, height: h };
 }
 
-/** Multi-scale denoised QR finder detector: handles 12MP phone shots where QR is 25~100% of frame + high-ISO noise */
+/** Multi-scale denoised QR finder detector for high-resolution phone photos where QR fills 25~100% of frame */
 function detectQrRobust(img: RawImage): { qr: NonNullable<ReturnType<typeof jsQR>>; scale: number } | null {
   const longest = Math.max(img.width, img.height);
 
-  // Pass 1: Area-averaged ~1150px copy (keeps small QRs inside 12MP photos >= 5px/module while cancelling pixel noise)
+  // Pass 1: Area-averaged ~1150px copy (keeps small QRs inside high-resolution photos while cancelling pixel noise)
   if (longest > 1200) {
     const { scaled, scale } = downscaleAreaAverage(img, 1150);
     const q1 = jsQR(scaled.data, scaled.width, scaled.height, { inversionAttempts: 'dontInvert' });
@@ -707,7 +707,7 @@ function demodulateSingleEllipse(
 }
 
 /**
- * Full end-to-end SDMQR verifier from any RawImage (camera frame, 12MP still photo, or PNG upload).
+ * Full end-to-end SDMQR verifier from any RawImage (camera frame, still photo, or PNG upload).
  */
 export async function verifySdmqrImage(
   img: RawImage,

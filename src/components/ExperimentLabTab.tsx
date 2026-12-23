@@ -62,6 +62,8 @@ export const ExperimentLabTab: React.FC<ExperimentLabTabProps> = ({
   logs,
   onClearLogs,
 }) => {
+  const measuredLogs = logs.filter((entry) => entry.source !== 'simulation');
+  const simulationLogs = logs.filter((entry) => entry.source === 'simulation');
   const [stressLevel, setStressLevel] = useState<SimulationStressLevel>('moderate');
   const [trials, setTrials] = useState<number>(20);
   const [runningBench, setRunningBench] = useState(false);
@@ -134,7 +136,7 @@ export const ExperimentLabTab: React.FC<ExperimentLabTabProps> = ({
   };
 
   const handleExportLogsCsv = () => {
-    if (logs.length === 0) return;
+    if (measuredLogs.length === 0) return;
     downloadCsv(
       'sdmqr-measured-phone-logs.csv',
       [
@@ -157,7 +159,7 @@ export const ExperimentLabTab: React.FC<ExperimentLabTabProps> = ({
         '처리시간(ms)',
         '메모',
       ],
-      logs.map((l) => [
+      measuredLogs.map((l) => [
         l.timestamp,
         l.source,
         l.scenario,
@@ -263,7 +265,7 @@ export const ExperimentLabTab: React.FC<ExperimentLabTabProps> = ({
       <section className="surface stack">
         <div className="section-head">
           <div>
-            <h2 className="section-title">스마트폰 실측 실험 기록표 ({logs.length}건 · 보고서 주 데이터)</h2>
+            <h2 className="section-title">스마트폰 실측 실험 기록표 ({measuredLogs.length}건 · 보고서 주 데이터)</h2>
             <p className="section-sub">
               검증 탭에서 실제 인쇄 크기(mm), 촬영 거리(cm), 기본 카메라 호환 여부, 정답 대조 실측 BER을 기록한 데이터입니다.
             </p>
@@ -273,7 +275,7 @@ export const ExperimentLabTab: React.FC<ExperimentLabTabProps> = ({
               type="button"
               className="btn btn-sm"
               onClick={handleExportLogsCsv}
-              disabled={logs.length === 0}
+              disabled={measuredLogs.length === 0}
             >
               실측 CSV 저장
             </button>
@@ -288,7 +290,7 @@ export const ExperimentLabTab: React.FC<ExperimentLabTabProps> = ({
           </div>
         </div>
 
-        {logs.length === 0 ? (
+        {measuredLogs.length === 0 ? (
           <div className="well" style={{ textAlign: 'center', color: '#646e7f', fontSize: '0.84rem' }}>
             아직 저장된 실측 기록이 없습니다. 검증 탭에서 실제 출력물이나 화면 QR을 촬영한 뒤 인쇄 크기(mm)·거리(cm)를 적어 저장하세요.
           </div>
@@ -311,7 +313,7 @@ export const ExperimentLabTab: React.FC<ExperimentLabTabProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {logs.map((l) => (
+                {measuredLogs.map((l) => (
                   <tr key={l.id}>
                     <td className="mono">{l.timestamp}</td>
                     <td>{l.scenario}</td>
@@ -348,6 +350,11 @@ export const ExperimentLabTab: React.FC<ExperimentLabTabProps> = ({
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+        {simulationLogs.length > 0 && (
+          <div className="note-bar" style={{ fontSize: '0.78rem' }}>
+            생성 탭 내부 검증 로그 {simulationLogs.length}건은 스마트폰 실측 표에서 제외했습니다. 아래 광학 시뮬레이션 결과와 함께 참고할 수 있습니다.
           </div>
         )}
       </section>

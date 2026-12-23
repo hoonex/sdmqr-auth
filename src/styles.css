@@ -65,6 +65,14 @@ textarea {
   outline: none;
 }
 
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 3px solid #93b4ff;
+  outline-offset: 2px;
+}
+
 code,
 .mono {
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
