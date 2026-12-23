@@ -1,21 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  Camera,
-  CameraOff,
-  CheckCircle2,
-  ClipboardCheck,
-  ExternalLink,
-  HelpCircle,
-  ImagePlus,
-  KeyRound,
-  PlusCircle,
-  ShieldAlert,
-  ShieldCheck,
-  ShieldOff,
-  Sparkles,
-} from 'lucide-react';
-import {
   estimateRecommendedPrintMm,
   HAMMING_MODES,
   verifySdmqrImage,
@@ -23,57 +7,124 @@ import {
   type ExperimentLogEntry,
   type RawImage,
   type VerifyResult,
+  type VerifyStatus,
 } from '../sdmqr';
+
+export interface PersistedVerifyState {
+  sourceType: 'camera' | 'photo' | 'simulation';
+  sourceLabel: string;
+  lastRawImage: RawImage | null;
+  result: VerifyResult | null;
+  logScenario: AttackScenario | 'unknown';
+}
 
 interface VerifyTabProps {
   trustedPublicKeyHex: string;
   setTrustedPublicKeyHex: (v: string) => void;
   defaultPublicKeyHex: string;
-  incomingImage: { img: RawImage; label: string; scenario: AttackScenario; seq: number } | null;
+  incomingImage: {
+    img: RawImage;
+    label: string;
+    scenario: AttackScenario | 'unknown';
+    seq: number;
+  } | null;
+  onConsumeIncoming: () => void;
+  verifyState: PersistedVerifyState;
+  onUpdateVerify: (next: Partial<PersistedVerifyState>) => void;
   onAddExperimentLog: (entry: ExperimentLogEntry) => void;
 }
 
 const MAX_PHOTO_DIM = 3200;
 
+/** Decodes any JPEG/PNG/HEIC/WebP blob honoring EXIF rotation, with safe <img> fallback for iOS/Android Safari */
 async function blobToRawImage(blob: Blob): Promise<RawImage> {
-  const bitmap = await createImageBitmap(blob);
-  const longest = Math.max(bitmap.width, bitmap.height);
-  const scale = longest > MAX_PHOTO_DIM ? MAX_PHOTO_DIM / longest : 1;
-  const w = Math.max(1, Math.round(bitmap.width * scale));
-  const h = Math.max(1, Math.round(bitmap.height * scale));
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas 2D 컨텍스트 생성 실패');
-  ctx.drawImage(bitmap, 0, 0, w, h);
-  bitmap.close();
-  const imgData = ctx.getImageData(0, 0, w, h);
-  return { data: imgData.data, width: w, height: h };
+  const drawScaled = (src: CanvasImageSource, origW: number, origH: number): RawImage => {
+    const longest = Math.max(origW, origH);
+    const scale = longest > MAX_PHOTO_DIM ? MAX_PHOTO_DIM / longest : 1;
+    const w = Math.max(1, Math.round(origW * scale));
+    const h = Math.max(1, Math.round(origH * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D 컨텍스트 생성 실패');
+    ctx.drawImage(src, 0, 0, w, h);
+    const imgData = ctx.getImageData(0, 0, w, h);
+    return { data: imgData.data, width: w, height: h };
+  };
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+      try {
+        return drawScaled(bitmap, bitmap.width, bitmap.height);
+      } finally {
+        bitmap.close();
+      }
+    } catch {
+      // Fall through to HTMLImageElement loader
+    }
+  }
+
+  return await new Promise<RawImage>((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        resolve(drawScaled(img, img.naturalWidth || img.width, img.naturalHeight || img.height));
+      } catch (e) {
+        reject(e);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('이미지 파일을 읽을 수 없습니다.'));
+    };
+    img.src = url;
+  });
 }
+
+const STATUS_KICKER: Record<VerifyStatus, string> = {
+  AUTHENTIC: 'AUTHENTIC · 정품 확인',
+  SIGNATURE_MISMATCH: 'QSHING ALERT · 서명 불일치',
+  UNTRUSTED_KEY: 'UNTRUSTED KEY · 미등록 키',
+  DECODE_ERROR: 'DECODE ERROR · 손상 검출',
+  NO_SECONDARY_CHANNEL: 'STANDARD QR · 보조 채널 없음',
+  QR_NOT_FOUND: 'NOT FOUND · 인식 실패',
+};
 
 export const VerifyTab: React.FC<VerifyTabProps> = ({
   trustedPublicKeyHex,
   setTrustedPublicKeyHex,
   defaultPublicKeyHex,
   incomingImage,
+  onConsumeIncoming,
+  verifyState,
+  onUpdateVerify,
   onAddExperimentLog,
 }) => {
+  const { sourceType, sourceLabel, lastRawImage, result, logScenario } = verifyState;
+
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [liveHint, setLiveHint] = useState<string>('QR을 사각형 안에 맞추세요');
   const [decoding, setDecoding] = useState(false);
-  const [sourceType, setSourceType] = useState<'camera' | 'photo' | 'simulation'>('photo');
-  const [sourceLabel, setSourceLabel] = useState<string>('');
-  const [lastRawImage, setLastRawImage] = useState<RawImage | null>(null);
-  const [result, setResult] = useState<VerifyResult | null>(null);
-  const [logScenario, setLogScenario] = useState<AttackScenario | 'unknown'>('normal');
   const [logNote, setLogNote] = useState('');
   const [savedFeedback, setSavedFeedback] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const scanTimerRef = useRef<number | null>(null);
-  const busyRef = useRef(false);
+  const frameBusyRef = useRef(false);
+  const epochRef = useRef(0);
+  const trustedKeyRef = useRef(trustedPublicKeyHex);
+  const stableFailureRef = useRef<{ status: VerifyStatus | null; count: number }>({
+    status: null,
+    count: 0,
+  });
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const captureInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -81,37 +132,9 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
   const unwarpCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const orientCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  const runVerification = useCallback(
-    async (
-      img: RawImage,
-      src: 'camera' | 'photo' | 'simulation',
-      label: string,
-      stopOnSuccess = false
-    ) => {
-      if (busyRef.current) return;
-      busyRef.current = true;
-      setDecoding(true);
-      try {
-        const res = await verifySdmqrImage(img, trustedPublicKeyHex);
-        // For live scanning, don't overwrite a previous good result with empty QR_NOT_FOUND frames
-        if (src === 'camera' && res.status === 'QR_NOT_FOUND') {
-          return;
-        }
-        setLastRawImage(img);
-        setSourceType(src);
-        setSourceLabel(label);
-        setResult(res);
-
-        if (stopOnSuccess && res.status !== 'QR_NOT_FOUND') {
-          stopCamera();
-        }
-      } finally {
-        busyRef.current = false;
-        setDecoding(false);
-      }
-    },
-    [trustedPublicKeyHex]
-  );
+  useEffect(() => {
+    trustedKeyRef.current = trustedPublicKeyHex;
+  }, [trustedPublicKeyHex]);
 
   const stopCamera = useCallback(() => {
     if (scanTimerRef.current !== null) {
@@ -125,6 +148,8 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
     if (videoRef.current) {
       videoRef.current.srcObject = null;
     }
+    stableFailureRef.current = { status: null, count: 0 };
+    frameBusyRef.current = false;
     setCameraActive(false);
   }, []);
 
@@ -132,14 +157,50 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
     return () => stopCamera();
   }, [stopCamera]);
 
-  // Handle direct test sent from GenerateTab
+  /** Runs a manual / deliberate verification (shutter, upload, paste, or direct test) — never dropped by live frames! */
+  const runManualVerification = useCallback(
+    async (
+      img: RawImage,
+      src: 'camera' | 'photo' | 'simulation',
+      label: string,
+      scenarioOverride?: AttackScenario | 'unknown'
+    ) => {
+      stopCamera();
+      const myEpoch = ++epochRef.current;
+      setCameraError(null);
+      setDecoding(true);
+      try {
+        const res = await verifySdmqrImage(img, trustedKeyRef.current);
+        if (epochRef.current !== myEpoch) return;
+        onUpdateVerify({
+          lastRawImage: img,
+          sourceType: src,
+          sourceLabel: label,
+          result: res,
+          ...(scenarioOverride ? { logScenario: scenarioOverride } : {}),
+        });
+      } catch (e) {
+        if (epochRef.current === myEpoch) {
+          setCameraError(e instanceof Error ? e.message : String(e));
+        }
+      } finally {
+        if (epochRef.current === myEpoch) {
+          setDecoding(false);
+        }
+      }
+    },
+    [onUpdateVerify, stopCamera]
+  );
+
+  // Consume incoming direct test from GenerateTab exactly once
   useEffect(() => {
     if (!incomingImage) return;
-    setLogScenario(incomingImage.scenario);
-    void runVerification(incomingImage.img, 'simulation', `생성 탭 직접 테스트 · ${incomingImage.label}`);
-  }, [incomingImage, runVerification]);
+    const { img, label, scenario } = incomingImage;
+    onConsumeIncoming();
+    void runManualVerification(img, 'simulation', `생성 탭 직접 테스트 · ${label}`, scenario);
+  }, [incomingImage, onConsumeIncoming, runManualVerification]);
 
-  // Clipboard paste (Ctrl+V) support for instant screenshot/photo verification
+  // Clipboard paste (Ctrl+V)
   useEffect(() => {
     const onPaste = async (e: ClipboardEvent) => {
       const items = e.clipboardData?.items;
@@ -148,8 +209,12 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
         if (item.type.startsWith('image/')) {
           const file = item.getAsFile();
           if (file) {
-            const raw = await blobToRawImage(file);
-            await runVerification(raw, 'photo', `클립보드 이미지 (${raw.width}×${raw.height})`);
+            try {
+              const raw = await blobToRawImage(file);
+              await runManualVerification(raw, 'photo', `클립보드 (${raw.width}×${raw.height})`);
+            } catch (err) {
+              setCameraError(err instanceof Error ? err.message : String(err));
+            }
           }
           break;
         }
@@ -157,13 +222,12 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [runVerification]);
+  }, [runManualVerification]);
 
-  // Draw the 3-stage Computer Vision Preprocessing & Ellipse Demodulation HUD
+  // Draw the 3-stage Computer Vision pipeline canvases whenever result or image updates (including after tab revisit!)
   useEffect(() => {
     if (!result) return;
 
-    // Stage 1: Original image + detected 4 QR corners
     if (lastRawImage && origCanvasRef.current) {
       const c = origCanvasRef.current;
       const maxW = 480;
@@ -189,7 +253,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
           ctx.drawImage(tmp, 0, 0, c.width, c.height);
         }
         if (result.corners) {
-          ctx.strokeStyle = result.ok ? '#10b981' : '#ef4444';
+          ctx.strokeStyle = result.ok ? '#0c6b3f' : '#b42318';
           ctx.lineWidth = 3;
           ctx.beginPath();
           result.corners.forEach((pt, idx) => {
@@ -202,16 +266,15 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
           ctx.stroke();
 
           result.corners.forEach((pt) => {
-            ctx.fillStyle = '#0ea5e9';
+            ctx.fillStyle = '#2563eb';
             ctx.beginPath();
-            ctx.arc(pt.x * scale, pt.y * scale, 5, 0, Math.PI * 2);
+            ctx.arc(pt.x * scale, pt.y * scale, 4.5, 0, Math.PI * 2);
             ctx.fill();
           });
         }
       }
     }
 
-    // Stage 2: Perspective-unwarped flat QR image
     if (result.unwarpedImage && unwarpCanvasRef.current) {
       const u = result.unwarpedImage;
       const c = unwarpCanvasRef.current;
@@ -223,7 +286,6 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
       }
     }
 
-    // Stage 3: Ellipse orientation demodulation map ('/' blue = 0, '\' orange = 1)
     if (result.orientationSamples && result.gridSize && orientCanvasRef.current) {
       const N = result.gridSize;
       const cell = 10;
@@ -232,11 +294,10 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
       c.height = N * cell;
       const ctx = c.getContext('2d');
       if (ctx) {
-        ctx.fillStyle = '#f8fafc';
+        ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, c.width, c.height);
 
-        // Draw subtle finder boxes for spatial reference
-        ctx.fillStyle = '#cbd5e1';
+        ctx.fillStyle = '#dfe3ea';
         ctx.fillRect(0, 0, 7 * cell, 7 * cell);
         ctx.fillRect((N - 7) * cell, 0, 7 * cell, 7 * cell);
         ctx.fillRect(0, (N - 7) * cell, 7 * cell, 7 * cell);
@@ -251,11 +312,9 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
           ctx.beginPath();
           const r = cell * 0.36;
           if (s.bit === 0) {
-            // '/'
             ctx.moveTo(cx - r, cy + r);
             ctx.lineTo(cx + r, cy - r);
           } else {
-            // '\'
             ctx.moveTo(cx - r, cy - r);
             ctx.lineTo(cx + r, cy + r);
           }
@@ -267,7 +326,15 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
 
   const startCamera = async () => {
     setCameraError(null);
+    setLiveHint('카메라 초기화 중...');
+    stableFailureRef.current = { status: null, count: 0 };
+    const sessionEpoch = ++epochRef.current;
+
     try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('이 브라우저는 실시간 카메라 API를 지원하지 않습니다.');
+      }
+
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: 'environment' },
@@ -277,7 +344,6 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
         audio: false,
       });
 
-      // Request continuous autofocus when supported by Android Chrome
       const track = stream.getVideoTracks()[0];
       if (track && 'applyConstraints' in track) {
         try {
@@ -295,36 +361,79 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
         await videoRef.current.play();
       }
       setCameraActive(true);
+      setLiveHint('QR을 사각형 안에 맞추고 잠시 고정하세요');
 
-      // Periodic live video scan (every 420ms)
-      scanTimerRef.current = window.setInterval(() => {
+      scanTimerRef.current = window.setInterval(async () => {
         const video = videoRef.current;
-        if (!video || video.readyState < 2 || busyRef.current) return;
+        if (!video || video.readyState < 2 || frameBusyRef.current) return;
         const w = video.videoWidth;
         const h = video.videoHeight;
         if (!w || !h) return;
-        const c = document.createElement('canvas');
-        c.width = w;
-        c.height = h;
-        const ctx = c.getContext('2d');
-        if (!ctx) return;
-        ctx.drawImage(video, 0, 0, w, h);
-        const id = ctx.getImageData(0, 0, w, h);
-        void runVerification(
-          { data: id.data, width: w, height: h },
-          'camera',
-          `실시간 카메라 (${w}×${h})`,
-          true
-        );
-      }, 420);
+
+        frameBusyRef.current = true;
+        try {
+          const c = document.createElement('canvas');
+          c.width = w;
+          c.height = h;
+          const ctx = c.getContext('2d');
+          if (!ctx) return;
+          ctx.drawImage(video, 0, 0, w, h);
+          const id = ctx.getImageData(0, 0, w, h);
+          const raw: RawImage = { data: id.data, width: w, height: h };
+
+          const res = await verifySdmqrImage(raw, trustedKeyRef.current);
+          if (epochRef.current !== sessionEpoch) return;
+
+          if (res.status === 'QR_NOT_FOUND') {
+            stableFailureRef.current = { status: null, count: 0 };
+            setLiveHint('QR 찾는 중 · 12~20 cm 거리 권장');
+            return;
+          }
+
+          // Authentic locks immediately!
+          if (res.status === 'AUTHENTIC') {
+            stopCamera();
+            onUpdateVerify({
+              lastRawImage: raw,
+              sourceType: 'camera',
+              sourceLabel: `실시간 카메라 (${w}×${h})`,
+              result: res,
+            });
+            return;
+          }
+
+          // For non-authentic outcomes (e.g. blurry autofocus transition), require 3 consistent frames
+          // before stopping so unfocused frames never falsely declare a real SDMQR as plain QR!
+          const confPct = Math.round(res.meanOrientationConfidence * 100);
+          if (stableFailureRef.current.status === res.status) {
+            stableFailureRef.current.count += 1;
+          } else {
+            stableFailureRef.current = { status: res.status, count: 1 };
+          }
+
+          const cnt = stableFailureRef.current.count;
+          setLiveHint(`초점·서명 확인 중 (${cnt}/3) · 타원 신뢰도 ${confPct}%`);
+
+          if (cnt >= 3) {
+            stopCamera();
+            onUpdateVerify({
+              lastRawImage: raw,
+              sourceType: 'camera',
+              sourceLabel: `실시간 카메라 (${w}×${h})`,
+              result: res,
+            });
+          }
+        } finally {
+          frameBusyRef.current = false;
+        }
+      }, 450);
     } catch (e) {
       setCameraError(
-        `카메라를 열 수 없습니다: ${e instanceof Error ? e.message : String(e)}. 아래 '12MP 사진 촬영' 또는 '사진 업로드'를 이용하세요.`
+        `${e instanceof Error ? e.message : String(e)} — 아래 '12MP 사진 촬영' 또는 '사진 업로드'를 이용하세요.`
       );
     }
   };
 
-  /** Captures full-resolution still photo via ImageCapture.takePhoto() when camera is active, or falls back to native phone camera shutter */
   const handleHighResShutter = async () => {
     const track = streamRef.current?.getVideoTracks()[0];
     const ImageCaptureCtor = (window as unknown as {
@@ -337,11 +446,10 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
         const cap = new ImageCaptureCtor(track);
         const blob = await cap.takePhoto();
         const raw = await blobToRawImage(blob);
-        stopCamera();
-        await runVerification(raw, 'photo', `고화질 셔터 촬영 (${raw.width}×${raw.height})`);
+        await runManualVerification(raw, 'photo', `고화질 셔터 (${raw.width}×${raw.height})`);
         return;
       } catch {
-        // Fallback to frame grab below
+        // Fallback to frame capture below
       } finally {
         setDecoding(false);
       }
@@ -356,8 +464,7 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
       if (ctx) {
         ctx.drawImage(v, 0, 0);
         const id = ctx.getImageData(0, 0, c.width, c.height);
-        stopCamera();
-        await runVerification(
+        await runManualVerification(
           { data: id.data, width: c.width, height: c.height },
           'camera',
           `카메라 스냅샷 (${c.width}×${c.height})`
@@ -366,7 +473,6 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
       }
     }
 
-    // Fallback: native smartphone camera app (full 12MP sensor!)
     captureInputRef.current?.click();
   };
 
@@ -377,10 +483,9 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
     try {
       setDecoding(true);
       const raw = await blobToRawImage(file);
-      await runVerification(raw, 'photo', `${labelPrefix}: ${file.name} (${raw.width}×${raw.height})`);
+      await runManualVerification(raw, 'photo', `${labelPrefix} (${raw.width}×${raw.height})`);
     } catch (err) {
       setCameraError(err instanceof Error ? err.message : String(err));
-    } finally {
       setDecoding(false);
     }
   };
@@ -405,83 +510,62 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
       note: logNote || sourceLabel,
     });
     setSavedFeedback(true);
-    setTimeout(() => setSavedFeedback(false), 1800);
-  };
-
-  const renderVerdictIcon = (status: VerifyResult['status']) => {
-    switch (status) {
-      case 'AUTHENTIC':
-        return <ShieldCheck size={28} color="#059669" style={{ flexShrink: 0 }} />;
-      case 'SIGNATURE_MISMATCH':
-        return <ShieldAlert size={28} color="#dc2626" style={{ flexShrink: 0 }} />;
-      case 'UNTRUSTED_KEY':
-        return <ShieldOff size={28} color="#7c3aed" style={{ flexShrink: 0 }} />;
-      case 'DECODE_ERROR':
-        return <AlertTriangle size={28} color="#d97706" style={{ flexShrink: 0 }} />;
-      default:
-        return <HelpCircle size={28} color="#64748b" style={{ flexShrink: 0 }} />;
-    }
+    setTimeout(() => setSavedFeedback(false), 1600);
   };
 
   return (
-    <div className="two-col">
+    <div className="split">
       {/* Left: Camera & Photo Input */}
       <div className="stack">
-        <div className="card stack">
+        <section className="surface stack">
           <div>
-            <h2 className="card-title">
-              <Camera size={18} color="#1d4ed8" /> 활동 3 · 스마트폰 촬영 및 진위 스캐너
-            </h2>
-            <p className="card-desc">
-              타원의 미세한 기울기를 읽으려면 <strong>12~20 cm 근접 거리</strong>에서 초점을 맞춘 뒤{' '}
-              <strong>고화질 사진 셔터</strong>로 찍는 것이 가장 정확합니다.
+            <h2 className="section-title">카메라 · 사진 검증</h2>
+            <p className="section-sub">
+              12~20 cm 근접 거리에서 초점을 맞춘 뒤 고화질 사진 촬영을 권장합니다.
             </p>
           </div>
 
-          <div className="video-stage">
-            <video ref={videoRef} className="video-el" playsInline muted />
+          <div className="camera-box">
+            <video ref={videoRef} className="camera-video" autoPlay playsInline muted />
             {cameraActive ? (
-              <div className="video-overlay-guide">
-                <div className="guide-frame" />
-              </div>
+              <>
+                <div className="camera-guide">
+                  <div className="camera-reticle" />
+                </div>
+                <div className="camera-hud">{liveHint}</div>
+              </>
             ) : (
-              <div className="video-placeholder">
-                <Camera size={36} opacity={0.6} />
-                <div>
-                  <strong>실시간 카메라</strong>를 켜거나, 아래 <strong>12MP 사진 촬영 / 업로드</strong>로
-                  검증할 QR 사진을 선택하세요.
-                </div>
-                <div style={{ fontSize: '0.78rem', opacity: 0.75 }}>
-                  (PC에서는 스크린샷 복사 후 Ctrl+V 붙여넣기도 바로 작동합니다)
-                </div>
+              <div className="camera-idle">
+                <strong>촬영 또는 이미지 선택</strong>
+                <span>실시간 카메라를 켜거나 12MP 사진 촬영 · 파일 업로드 · Ctrl+V 붙여넣기</span>
               </div>
             )}
           </div>
 
           {cameraError && (
-            <div className="verdict-banner verdict-DECODE_ERROR" style={{ padding: 12 }}>
-              <div style={{ fontSize: '0.84rem' }}>{cameraError}</div>
+            <div className="verdict verdict-DECODE_ERROR" style={{ padding: 14 }}>
+              <p className="verdict-desc">{cameraError}</p>
             </div>
           )}
 
-          <div className="btn-row">
+          <div className="actions">
             {!cameraActive ? (
-              <button type="button" className="btn btn-primary" onClick={startCamera}>
-                <Camera size={15} /> 실시간 카메라 켜기
+              <button type="button" className="btn btn-dark" onClick={startCamera}>
+                실시간 카메라
               </button>
             ) : (
               <button type="button" className="btn btn-danger" onClick={stopCamera}>
-                <CameraOff size={15} /> 카메라 중지
+                카메라 중지
               </button>
             )}
 
             <button
               type="button"
-              className="btn btn-emerald"
+              className="btn btn-blue"
               onClick={handleHighResShutter}
               disabled={decoding}
             >
-              <Sparkles size={15} /> {cameraActive ? '초고화질 스틸 셔터' : '12MP 폰 카메라 촬영 (추천)'}
+              {decoding ? '분석 중...' : cameraActive ? '지금 고화질 셔터' : '12MP 사진 촬영'}
             </button>
 
             <button
@@ -490,11 +574,10 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
               onClick={() => fileInputRef.current?.click()}
               disabled={decoding}
             >
-              <ImagePlus size={15} /> 사진 파일 업로드
+              파일 업로드
             </button>
           </div>
 
-          {/* Hidden native inputs */}
           <input
             ref={captureInputRef}
             type="file"
@@ -510,208 +593,169 @@ export const VerifyTab: React.FC<VerifyTabProps> = ({
             style={{ display: 'none' }}
             onChange={(e) => handleFileChange(e, '파일 업로드')}
           />
-        </div>
+        </section>
 
-        {/* Trusted Public Key Card */}
-        <div className="card stack">
+        <section className="surface stack-sm">
           <div className="field">
-            <label className="field-label">
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <KeyRound size={14} /> 신뢰하는 공식 기관 공개키 (Ed25519 · 64 Hex)
-              </span>
+            <div className="field-head">
+              <span>신뢰 공개키 (Ed25519 · 64 Hex)</span>
               <button
                 type="button"
                 className="btn btn-sm"
                 onClick={() => setTrustedPublicKeyHex(defaultPublicKeyHex)}
               >
-                기본 공식 키 복원
+                기본 키 복원
               </button>
-            </label>
+            </div>
             <textarea
               className="textarea mono"
               value={trustedPublicKeyHex}
               onChange={(e) => setTrustedPublicKeyHex(e.target.value.trim())}
-              style={{ fontSize: '0.78rem', minHeight: 54 }}
+              style={{ fontSize: '0.76rem' }}
             />
           </div>
           {lastRawImage && (
-            <button
-              type="button"
-              className="btn btn-soft btn-sm"
-              onClick={() => runVerification(lastRawImage, sourceType, sourceLabel)}
-              disabled={decoding}
-            >
-              현재 공개키로 마지막 사진 다시 검증
-            </button>
+            <div className="actions">
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => runManualVerification(lastRawImage, sourceType, sourceLabel)}
+                disabled={decoding}
+              >
+                현재 공개키로 다시 검증
+              </button>
+            </div>
           )}
-        </div>
+        </section>
       </div>
 
-      {/* Right: Verdict, Telemetry, and 3-Stage Computer Vision Pipeline HUD */}
+      {/* Right: Verdict & 3-Stage Pipeline */}
       <div className="stack">
         {!result ? (
-          <div className="card" style={{ textAlign: 'center', padding: '44px 24px', color: '#64748b' }}>
-            <ShieldCheck size={42} opacity={0.35} style={{ marginBottom: 10 }} />
-            <div style={{ fontWeight: 800, color: '#334155', fontSize: '1rem' }}>
-              검증 결과가 여기에 표시됩니다
-            </div>
-            <p style={{ fontSize: '0.86rem', margin: '6px 0 0' }}>
-              왼쪽에서 QR을 촬영하거나, <strong>QR 생성 탭 → 즉시 검증 탭으로 테스트</strong> 버튼을 눌러
-              전처리·타원 복조·전자서명 검증 전 과정을 확인해보세요.
-            </p>
+          <div className="empty-state">
+            <strong>대기 중</strong>
+            QR을 촬영하거나 생성 탭에서 ‘바로 검증하기’를 누르면 전처리·타원 복조·서명 결과가 표시됩니다.
           </div>
         ) : (
           <>
-            {/* Verdict Banner */}
-            <div className={`verdict-banner verdict-${result.status}`}>
-              {renderVerdictIcon(result.status)}
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <h3 className="verdict-title">{result.summary}</h3>
-                <p className="verdict-detail">{result.detail}</p>
-                {result.decodedUrl && (
-                  <div className="verdict-url mono">
-                    <strong>QR 원문 URL:</strong> {result.decodedUrl}{' '}
-                    {result.ok && /^https?:\/\//i.test(result.decodedUrl) && (
-                      <a
-                        href={result.decodedUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        style={{
-                          marginLeft: 6,
-                          color: '#059669',
-                          fontWeight: 700,
-                          textDecoration: 'underline',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: 3,
-                        }}
-                      >
-                        안전 접속 <ExternalLink size={12} />
-                      </a>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
+            <section className={`verdict verdict-${result.status}`}>
+              <span className="verdict-kicker mono">{STATUS_KICKER[result.status]}</span>
+              <h3 className="verdict-title">{result.summary}</h3>
+              <p className="verdict-desc">{result.detail}</p>
+              {result.decodedUrl && (
+                <div className="verdict-url mono">
+                  <span>{result.decodedUrl}</span>
+                  {result.ok && /^https?:\/\//i.test(result.decodedUrl) && (
+                    <a
+                      href={result.decodedUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="verdict-link"
+                    >
+                      열기
+                    </a>
+                  )}
+                </div>
+              )}
+            </section>
 
-            {/* Technical Metrics */}
-            <div className="card stack">
-              <div className="card-header" style={{ marginBottom: 0 }}>
-                <h3 className="card-title">해밍 오류정정 & 전자서명 판독 리포트</h3>
-                <span className="pill pill-slate mono">{Math.round(result.decodeMs)} ms</span>
+            <section className="surface stack">
+              <div className="section-head">
+                <h3 className="section-title">판독 리포트</h3>
+                <span className="tag tag-neutral mono">{Math.round(result.decodeMs)} ms</span>
               </div>
 
-              <div className="metrics-grid">
-                <div className="metric-box">
-                  <div className="metric-label">감지된 해밍코드</div>
-                  <div className="metric-val mono" style={{ fontSize: '0.9rem' }}>
+              <div className="metrics">
+                <div className="metric">
+                  <div className="metric-k">해밍코드</div>
+                  <div className="metric-v mono">
                     {result.detectedHammingMode
                       ? HAMMING_MODES[result.detectedHammingMode].shortLabel
-                      : '미검출'}
+                      : '없음'}
                   </div>
                 </div>
-                <div className="metric-box">
-                  <div className="metric-label">해밍 정정 오류</div>
-                  <div className="metric-val mono">
-                    {result.hammingErrorsCorrected} bit
-                    {result.doubleErrorsDetected > 0 && (
-                      <span style={{ color: '#dc2626', fontSize: '0.75rem' }}>
-                        {' '}
-                        (DED {result.doubleErrorsDetected})
-                      </span>
-                    )}
+                <div className="metric">
+                  <div className="metric-k">정정 오류</div>
+                  <div className="metric-v mono">
+                    {result.hammingErrorsCorrected}b
+                    {result.doubleErrorsDetected > 0 ? ` · DED ${result.doubleErrorsDetected}` : ''}
                   </div>
                 </div>
-                <div className="metric-box">
-                  <div className="metric-label">타원 기울기 신뢰도</div>
-                  <div className="metric-val mono">
+                <div className="metric">
+                  <div className="metric-k">타원 신뢰도</div>
+                  <div className="metric-v mono">
                     {(result.meanOrientationConfidence * 100).toFixed(1)}%
                   </div>
                 </div>
-                <div className="metric-box">
-                  <div className="metric-label">KeyID 일치</div>
-                  <div className="metric-val mono" style={{ fontSize: '0.9rem' }}>
+                <div className="metric">
+                  <div className="metric-k">KeyID</div>
+                  <div className="metric-v mono">
                     {result.detectedKeyId !== undefined
-                      ? `0x${result.detectedKeyId.toString(16).padStart(2, '0').toUpperCase()} `
-                      : '- '}
-                    {result.detectedKeyId !== undefined &&
-                      (result.keyIdMatched ? '✓' : '✗ 불일치')}
+                      ? `0x${result.detectedKeyId.toString(16).padStart(2, '0').toUpperCase()} ${
+                          result.keyIdMatched ? '일치' : '불일치'
+                        }`
+                      : '-'}
                   </div>
                 </div>
               </div>
 
-              <div style={{ fontSize: '0.78rem', color: '#475569' }}>
-                소스: <strong>{sourceLabel}</strong> · QR v{result.qrVersion ?? '-'} (
-                {result.gridSize ? `${result.gridSize}×${result.gridSize}` : '-'}) · 정밀 격자 동기화:{' '}
-                <strong>{result.usedExactMatrixSync ? '정확 일치 (Zero Bit-Slip)' : '적응 이진화 폴백'}</strong>
+              <div className="note-bar">
+                {sourceLabel} · QR v{result.qrVersion ?? '-'} (
+                {result.gridSize ? `${result.gridSize}×${result.gridSize}` : '-'}) ·{' '}
+                {result.usedExactMatrixSync ? '정밀 격자 동기화' : '적응 이진화'}
               </div>
 
-              {/* Save to Experiment Log */}
               {result.gridSize && (
-                <div
-                  style={{
-                    borderTop: '1px solid #e2e8f0',
-                    paddingTop: 12,
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    gap: 8,
-                    alignItems: 'center',
-                  }}
-                >
+                <div className="actions">
                   <select
                     className="select"
                     style={{ width: 'auto', padding: '7px 10px', fontSize: '0.82rem' }}
                     value={logScenario}
-                    onChange={(e) => setLogScenario(e.target.value as AttackScenario | 'unknown')}
+                    onChange={(e) =>
+                      onUpdateVerify({ logScenario: e.target.value as AttackScenario | 'unknown' })
+                    }
                   >
-                    <option value="normal">① 정상 QR</option>
-                    <option value="tampered_url">② 주소 변조 QR</option>
-                    <option value="corrupted_sig">③ 서명 위조 QR</option>
-                    <option value="wrong_key">④ 다른 키 QR</option>
-                    <option value="unknown">기타 / 일반 QR</option>
+                    <option value="normal">정상 QR</option>
+                    <option value="tampered_url">주소 변조</option>
+                    <option value="corrupted_sig">서명 위조</option>
+                    <option value="wrong_key">다른 키</option>
+                    <option value="unknown">일반 QR / 기타</option>
                   </select>
                   <input
                     className="input"
-                    style={{ flex: 1, minWidth: 140, padding: '7px 10px', fontSize: '0.82rem' }}
+                    style={{ flex: 1, minWidth: 130, padding: '7px 10px', fontSize: '0.82rem' }}
                     value={logNote}
                     onChange={(e) => setLogNote(e.target.value)}
-                    placeholder="메모 (예: 거리 15cm, A4 인쇄물)"
+                    placeholder="메모 (예: 15cm, A4 인쇄)"
                   />
-                  <button type="button" className="btn btn-primary btn-sm" onClick={handleSaveLog}>
-                    {savedFeedback ? <ClipboardCheck size={14} /> : <PlusCircle size={14} />}
-                    {savedFeedback ? '기록표에 저장됨!' : '실험 기록표에 저장'}
+                  <button type="button" className="btn btn-dark btn-sm" onClick={handleSaveLog}>
+                    {savedFeedback ? '저장됨' : '기록 추가'}
                   </button>
                 </div>
               )}
-            </div>
+            </section>
 
-            {/* 3-Stage Computer Vision Pipeline Visualization HUD */}
             {result.unwarpedImage && (
-              <div className="card stack">
+              <section className="surface stack">
                 <div>
-                  <h3 className="card-title">
-                    <CheckCircle2 size={17} color="#1d4ed8" /> 영상 전처리 → 투시 보정 → 타원 방향 복조 과정
-                  </h3>
-                  <p className="card-desc">
-                    보고서에 그대로 첨부할 수 있는 단계별 시각 확인 창입니다.
-                  </p>
+                  <h3 className="section-title">전처리 · 투시 보정 · 타원 방향 맵</h3>
+                  <p className="section-sub">파랑 0(/) · 주황 1(\) · 진할수록 기울기 신뢰도가 높습니다.</p>
                 </div>
-
-                <div className="pipeline-grid">
-                  <div className="pipeline-step">
-                    <span className="pipeline-step-title">① 입력 사진 + 4 기준점 검출</span>
-                    <canvas ref={origCanvasRef} className="pipeline-canvas" />
+                <div className="pipe-grid">
+                  <div className="pipe-item">
+                    <span className="pipe-label">1. 검출 4기준점</span>
+                    <canvas ref={origCanvasRef} className="pipe-canvas" />
                   </div>
-                  <div className="pipeline-step">
-                    <span className="pipeline-step-title">② 호모그래피 투시 보정 (정면화)</span>
-                    <canvas ref={unwarpCanvasRef} className="pipeline-canvas" />
+                  <div className="pipe-item">
+                    <span className="pipe-label">2. 호모그래피 정면화</span>
+                    <canvas ref={unwarpCanvasRef} className="pipe-canvas" />
                   </div>
-                  <div className="pipeline-step">
-                    <span className="pipeline-step-title">③ 2차 모멘트 타원 방향 맵 (/ · \)</span>
-                    <canvas ref={orientCanvasRef} className="pipeline-canvas" />
+                  <div className="pipe-item">
+                    <span className="pipe-label">3. 2차 모멘트 복조</span>
+                    <canvas ref={orientCanvasRef} className="pipe-canvas" />
                   </div>
                 </div>
-              </div>
+              </section>
             )}
           </>
         )}

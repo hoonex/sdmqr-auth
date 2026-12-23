@@ -1,17 +1,20 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, FlaskConical, QrCode, ScanLine, ShieldCheck } from 'lucide-react';
 import {
   generateRandomKeyPair,
   getDefaultAttackerKeyPair,
   getDefaultOfficialKeyPair,
   type AttackScenario,
   type ExperimentLogEntry,
+  type FourCaseVerificationRow,
+  type HammingBenchmarkRow,
   type HammingMode,
   type KeyPairInfo,
+  type QrEccLevel,
   type RawImage,
+  type VerifyResult,
 } from './sdmqr';
 import { GenerateTab } from './components/GenerateTab';
-import { VerifyTab } from './components/VerifyTab';
+import { VerifyTab, type PersistedVerifyState } from './components/VerifyTab';
 import { ExperimentLabTab } from './components/ExperimentLabTab';
 import { ReportGuideTab } from './components/ReportGuideTab';
 
@@ -26,6 +29,8 @@ export const App: React.FC = () => {
   const [defaultOfficialPubHex, setDefaultOfficialPubHex] = useState('');
   const [trustedPublicKeyHex, setTrustedPublicKeyHex] = useState('');
 
+  // Persisted Generate tab settings across tab switches
+  const [scenario, setScenario] = useState<AttackScenario>('normal');
   const [authenticUrl, setAuthenticUrl] = useState(
     'https://school.example.kr/notice/verify?id=2026'
   );
@@ -33,13 +38,28 @@ export const App: React.FC = () => {
     'https://schoo1-phish.bad/login?id=2026'
   );
   const [hammingMode, setHammingMode] = useState<HammingMode>('hamming15_11');
+  const [qrEcc, setQrEcc] = useState<QrEccLevel>('M');
+  const [interleave, setInterleave] = useState(true);
+
+  // Persisted Verify tab state across tab switches
+  const [verifyState, setVerifyState] = useState<PersistedVerifyState>({
+    sourceType: 'photo',
+    sourceLabel: '',
+    lastRawImage: null,
+    result: null,
+    logScenario: 'normal',
+  });
 
   const [incomingImage, setIncomingImage] = useState<{
     img: RawImage;
     label: string;
-    scenario: AttackScenario;
+    scenario: AttackScenario | 'unknown';
     seq: number;
   } | null>(null);
+
+  // Persisted Experiment Lab results across tab switches
+  const [benchRows, setBenchRows] = useState<HammingBenchmarkRow[] | null>(null);
+  const [fourRows, setFourRows] = useState<FourCaseVerificationRow[] | null>(null);
 
   const [logs, setLogs] = useState<ExperimentLogEntry[]>(() => {
     try {
@@ -67,7 +87,7 @@ export const App: React.FC = () => {
     try {
       localStorage.setItem(LOGS_STORAGE_KEY, JSON.stringify(logs));
     } catch {
-      // ignore quota errors
+      // ignore storage quota errors
     }
   }, [logs]);
 
@@ -83,14 +103,26 @@ export const App: React.FC = () => {
     setTrustedPublicKeyHex(off.publicKeyHex);
   };
 
-  const handleSendToVerifier = (img: RawImage, label: string, scenario: AttackScenario) => {
+  const handleSendToVerifier = (
+    img: RawImage,
+    label: string,
+    sc: AttackScenario | 'unknown'
+  ) => {
     setIncomingImage((prev) => ({
       img,
       label,
-      scenario,
+      scenario: sc,
       seq: (prev?.seq ?? 0) + 1,
     }));
     setTab('verify');
+  };
+
+  const handleConsumeIncoming = () => {
+    setIncomingImage(null);
+  };
+
+  const handleUpdateVerify = (next: Partial<PersistedVerifyState> & { result?: VerifyResult | null }) => {
+    setVerifyState((prev) => ({ ...prev, ...next }));
   };
 
   const handleAddLog = (entry: ExperimentLogEntry) => {
@@ -103,80 +135,74 @@ export const App: React.FC = () => {
 
   if (!officialKey || !attackerKey) {
     return (
-      <div style={{ padding: 40, textAlign: 'center', color: '#475569' }}>
-        Ed25519 키 초기화 중...
+      <div className="main" style={{ paddingTop: 64, textAlign: 'center', color: '#646e7f' }}>
+        초기화 중...
       </div>
     );
   }
 
   return (
     <div className="app-shell">
-      <header className="top-header">
-        <div className="top-header-inner">
-          <div className="brand-row">
-            <div className="brand-icon">
-              <ShieldCheck size={24} />
-            </div>
-            <div>
-              <h1 className="brand-title">
-                SDMQR Auth Studio
-                <span className="brand-badge">큐싱 방지 타원 서명 QR</span>
-              </h1>
-              <p className="brand-sub">
-                기울어진 타원(<code>/</code>=0 · <code>\</code>=1) 보조 채널 · Ed25519 전자서명 · 해밍/SECDED 오류정정 · 일반 QR 앱 100% 호환
-              </p>
-            </div>
+      <header className="top-nav">
+        <div className="top-nav-inner">
+          <div className="brand">
+            <h1 className="brand-name">SDMQR</h1>
+            <span className="brand-tag">타원 방향 전자서명 QR</span>
           </div>
+
+          <nav className="seg-nav" aria-label="주요 메뉴">
+            <button
+              type="button"
+              className={`seg-btn ${tab === 'generate' ? 'active' : ''}`}
+              onClick={() => setTab('generate')}
+            >
+              생성
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${tab === 'verify' ? 'active' : ''}`}
+              onClick={() => setTab('verify')}
+            >
+              검증
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${tab === 'experiment' ? 'active' : ''}`}
+              onClick={() => setTab('experiment')}
+            >
+              실험
+              {logs.length > 0 && <span className="seg-count">{logs.length}</span>}
+            </button>
+            <button
+              type="button"
+              className={`seg-btn ${tab === 'guide' ? 'active' : ''}`}
+              onClick={() => setTab('guide')}
+            >
+              원리·역할
+            </button>
+          </nav>
         </div>
       </header>
 
-      <nav className="tab-bar-wrap">
-        <div className="tab-bar">
-          <button
-            type="button"
-            className={`tab-btn ${tab === 'generate' ? 'active' : ''}`}
-            onClick={() => setTab('generate')}
-          >
-            <QrCode size={16} /> QR 생성 (4종 시나리오)
-          </button>
-          <button
-            type="button"
-            className={`tab-btn ${tab === 'verify' ? 'active' : ''}`}
-            onClick={() => setTab('verify')}
-          >
-            <ScanLine size={16} /> 진위 검증 (카메라/사진)
-          </button>
-          <button
-            type="button"
-            className={`tab-btn ${tab === 'experiment' ? 'active' : ''}`}
-            onClick={() => setTab('experiment')}
-          >
-            <FlaskConical size={16} /> 실험실 & CSV
-            {logs.length > 0 && <span className="tab-count">{logs.length}</span>}
-          </button>
-          <button
-            type="button"
-            className={`tab-btn ${tab === 'guide' ? 'active' : ''}`}
-            onClick={() => setTab('guide')}
-          >
-            <BookOpen size={16} /> 원리 & 역할분담
-          </button>
-        </div>
-      </nav>
-
-      <main className="main-content">
+      <main className="main">
         {tab === 'generate' && (
           <GenerateTab
             officialKey={officialKey}
             attackerKey={attackerKey}
             onRegenerateOfficialKey={handleRegenerateOfficialKey}
             onResetDefaultKeys={handleResetDefaultKeys}
+            scenario={scenario}
+            setScenario={setScenario}
             authenticUrl={authenticUrl}
             setAuthenticUrl={setAuthenticUrl}
             phishingUrl={phishingUrl}
             setPhishingUrl={setPhishingUrl}
             hammingMode={hammingMode}
             setHammingMode={setHammingMode}
+            qrEcc={qrEcc}
+            setQrEcc={setQrEcc}
+            interleave={interleave}
+            setInterleave={setInterleave}
             onSendToVerifier={handleSendToVerifier}
           />
         )}
@@ -187,6 +213,9 @@ export const App: React.FC = () => {
             setTrustedPublicKeyHex={setTrustedPublicKeyHex}
             defaultPublicKeyHex={defaultOfficialPubHex}
             incomingImage={incomingImage}
+            onConsumeIncoming={handleConsumeIncoming}
+            verifyState={verifyState}
+            onUpdateVerify={handleUpdateVerify}
             onAddExperimentLog={handleAddLog}
           />
         )}
@@ -198,6 +227,10 @@ export const App: React.FC = () => {
             authenticUrl={authenticUrl}
             phishingUrl={phishingUrl}
             hammingMode={hammingMode}
+            benchRows={benchRows}
+            setBenchRows={setBenchRows}
+            fourRows={fourRows}
+            setFourRows={setFourRows}
             logs={logs}
             onClearLogs={handleClearLogs}
           />
@@ -205,10 +238,6 @@ export const App: React.FC = () => {
 
         {tab === 'guide' && <ReportGuideTab />}
       </main>
-
-      <footer className="footer">
-        SDMQR Qshing-Defense Research Prototype · ISO/IEC 18004 Backward-Compatible Tilted-Ellipse Digital Signature + Generalized Hamming/SECDED ECC
-      </footer>
     </div>
   );
 };

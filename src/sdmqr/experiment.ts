@@ -247,9 +247,14 @@ export interface HammingBenchmarkRow {
   avgDecodeMs: number;
 }
 
+function yieldToMainThread(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 /**
  * Runs Activity #4 comparison across all 6 Hamming modes under realistic optical degradations:
  * compares verification success rate, QR version/size, print size (mm), and ECC corrections!
+ * Yields between trials so browser UI remains 100% responsive and streams rows live.
  */
 export async function runHammingComparisonBenchmark(params: {
   url: string;
@@ -258,8 +263,10 @@ export async function runHammingComparisonBenchmark(params: {
   trialsPerMode?: number;
   stressLevel?: 'mild' | 'moderate' | 'harsh';
   onProgress?: (doneModes: number, totalModes: number, currentLabel: string) => void;
+  onRowComplete?: (row: HammingBenchmarkRow, allSoFar: HammingBenchmarkRow[]) => void;
+  shouldCancel?: () => boolean;
 }): Promise<HammingBenchmarkRow[]> {
-  const trials = params.trialsPerMode ?? 8;
+  const trials = params.trialsPerMode ?? 6;
   const level = params.stressLevel ?? 'moderate';
 
   // Optical stress presets calibrated at cellPx = 12 so jsQR reliably locks while
@@ -274,8 +281,10 @@ export async function runHammingComparisonBenchmark(params: {
   const rows: HammingBenchmarkRow[] = [];
 
   for (let mIdx = 0; mIdx < HAMMING_MODE_LIST.length; mIdx++) {
+    if (params.shouldCancel?.()) break;
     const info = HAMMING_MODE_LIST[mIdx];
     params.onProgress?.(mIdx, HAMMING_MODE_LIST.length, info.label);
+    await yieldToMainThread();
 
     const code = await generateSdmqr({
       url: params.url,
@@ -293,6 +302,8 @@ export async function runHammingComparisonBenchmark(params: {
     let totalMs = 0;
 
     for (let t = 0; t < trials; t++) {
+      if (params.shouldCancel?.()) break;
+      await yieldToMainThread();
       const degraded = simulatePhonePhoto(cleanImg, {
         perspectiveTilt: cfg.tilt,
         rotationDeg: (t % 2 === 0 ? 1 : -1) * (cfg.rot * (0.4 + 0.6 * ((t + 1) / trials))),
@@ -311,7 +322,9 @@ export async function runHammingComparisonBenchmark(params: {
       totalMs += res.decodeMs;
     }
 
-    rows.push({
+    if (params.shouldCancel?.()) break;
+
+    const row: HammingBenchmarkRow = {
       mode: info.id,
       label: info.label,
       shortLabel: info.shortLabel,
@@ -327,10 +340,12 @@ export async function runHammingComparisonBenchmark(params: {
       avgErrorsCorrected: Math.round((totalCorrected / trials) * 10) / 10,
       avgDoubleErrorsDetected: Math.round((totalDed / trials) * 10) / 10,
       avgDecodeMs: Math.round(totalMs / trials),
-    });
+    };
+    rows.push(row);
+    params.onRowComplete?.(row, [...rows]);
   }
 
-  params.onProgress?.(HAMMING_MODE_LIST.length, HAMMING_MODE_LIST.length, '완료');
+  params.onProgress?.(rows.length, HAMMING_MODE_LIST.length, '완료');
   return rows;
 }
 
@@ -451,9 +466,12 @@ export async function runFourCaseAttackVerification(params: {
 
   const out: FourCaseVerificationRow[] = [];
   for (const item of testItems) {
+    await yieldToMainThread();
     const res = await verifySdmqrImage(item.img, params.officialPublicKeyHex);
     const passedTest =
-      item.expectedDecision === 'PASS' ? res.status === 'AUTHENTIC' : res.status !== 'AUTHENTIC' && res.status !== 'QR_NOT_FOUND';
+      item.expectedDecision === 'PASS'
+        ? res.status === 'AUTHENTIC'
+        : res.status !== 'AUTHENTIC' && res.status !== 'QR_NOT_FOUND';
 
     out.push({
       scenario: item.scenario,

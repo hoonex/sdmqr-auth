@@ -190,31 +190,44 @@ function boxDenoiseCopy(img: RawImage, radius: number): RawImage {
   return { data: out, width: w, height: h };
 }
 
-/** Multi-scale denoised QR finder detector: handles high-ISO noisy smartphone shots & 12MP stills */
+/** Multi-scale denoised QR finder detector: handles 12MP phone shots where QR is 25~100% of frame + high-ISO noise */
 function detectQrRobust(img: RawImage): { qr: NonNullable<ReturnType<typeof jsQR>>; scale: number } | null {
-  // Pass 1: Area-averaged ~820px copy (fast ~8ms + naturally cancels pixel ISO noise!)
-  if (Math.max(img.width, img.height) > 860) {
-    const { scaled, scale } = downscaleAreaAverage(img, 820);
+  const longest = Math.max(img.width, img.height);
+
+  // Pass 1: Area-averaged ~1150px copy (keeps small QRs inside 12MP photos >= 5px/module while cancelling pixel noise)
+  if (longest > 1200) {
+    const { scaled, scale } = downscaleAreaAverage(img, 1150);
     const q1 = jsQR(scaled.data, scaled.width, scaled.height, { inversionAttempts: 'dontInvert' });
     if (q1) return { qr: q1, scale };
 
-    // Pass 2: 3x3 box denoise on the ~820px copy (handles harsh sensor ISO noise!)
+    // Pass 2: 3x3 box denoise on the ~1150px copy
     const den1 = boxDenoiseCopy(scaled, 1);
     const q2 = jsQR(den1.data, den1.width, den1.height, { inversionAttempts: 'dontInvert' });
     if (q2) return { qr: q2, scale };
   }
 
-  // Pass 3: Direct detection on original size
+  // Pass 3: Area-averaged ~780px copy (fast + strong noise averaging when QR fills most of frame)
+  if (longest > 820) {
+    const { scaled, scale } = downscaleAreaAverage(img, 780);
+    const q3 = jsQR(scaled.data, scaled.width, scaled.height, { inversionAttempts: 'dontInvert' });
+    if (q3) return { qr: q3, scale };
+
+    const den3 = boxDenoiseCopy(scaled, 1);
+    const q4 = jsQR(den3.data, den3.width, den3.height, { inversionAttempts: 'dontInvert' });
+    if (q4) return { qr: q4, scale };
+  }
+
+  // Pass 4: Direct detection on original size (great for crisp uploads or small distant QRs)
   const qDirect = jsQR(img.data, img.width, img.height, { inversionAttempts: 'dontInvert' });
   if (qDirect) return { qr: qDirect, scale: 1 };
 
-  // Pass 4: 3x3 denoised original / 1100px copy (for small or noisy images)
-  const { scaled: sMid, scale: scaleMid } = downscaleAreaAverage(img, 1100);
-  const denMid = boxDenoiseCopy(sMid, 1);
-  const qMid = jsQR(denMid.data, denMid.width, denMid.height, { inversionAttempts: 'attemptBoth' });
-  if (qMid) return { qr: qMid, scale: scaleMid };
+  // Pass 5: 3x3 denoised original / 1500px copy (distant QR with ISO noise)
+  const { scaled: sHi, scale: scaleHi } = downscaleAreaAverage(img, 1500);
+  const denHi = boxDenoiseCopy(sHi, 1);
+  const qHi = jsQR(denHi.data, denHi.width, denHi.height, { inversionAttempts: 'attemptBoth' });
+  if (qHi) return { qr: qHi, scale: scaleHi };
 
-  // Pass 5: 5x5 denoised ~680px copy (extreme ISO noise / high-res blurred shot)
+  // Pass 6: 5x5 denoised ~680px copy (extreme ISO noise / high-res blurred close-up)
   const { scaled: sLo, scale: scaleLo } = downscaleAreaAverage(img, 680);
   const denLo = boxDenoiseCopy(sLo, 2);
   const qLo = jsQR(denLo.data, denLo.width, denLo.height, { inversionAttempts: 'attemptBoth' });
@@ -783,19 +796,19 @@ export async function verifySdmqrImage(
     };
   }
 
-  // Two direct local refinement passes converge anchor alignment to < 0.05 module before a SINGLE unwarp!
-  for (let pass = 0; pass < 2; pass++) {
+  // Three direct local refinement passes converge anchor alignment to < 0.04 module before a SINGLE unwarp!
+  for (let pass = 0; pass < 3; pass++) {
     const offsets = [
-      measureAnchorOffsetDirect(img, H, canonAnchors[0].x, canonAnchors[0].y, 1.5, 0.55),
-      measureAnchorOffsetDirect(img, H, canonAnchors[1].x, canonAnchors[1].y, 1.5, 0.55),
-      measureAnchorOffsetDirect(img, H, canonAnchors[2].x, canonAnchors[2].y, 1.5, 0.55),
+      measureAnchorOffsetDirect(img, H, canonAnchors[0].x, canonAnchors[0].y, 1.55, 0.85),
+      measureAnchorOffsetDirect(img, H, canonAnchors[1].x, canonAnchors[1].y, 1.55, 0.85),
+      measureAnchorOffsetDirect(img, H, canonAnchors[2].x, canonAnchors[2].y, 1.55, 0.85),
       version >= 2
-        ? measureAnchorOffsetDirect(img, H, canonAnchors[3].x, canonAnchors[3].y, 0.85, 0.55)
+        ? measureAnchorOffsetDirect(img, H, canonAnchors[3].x, canonAnchors[3].y, 0.9, 0.85)
         : { dx: 0, dy: 0 },
     ];
 
     const maxShift = Math.max(...offsets.map((o) => Math.hypot(o.dx, o.dy)));
-    if (maxShift < 0.04) break;
+    if (maxShift < 0.03) break;
 
     const refinedSrc: [Point2D, Point2D, Point2D, Point2D] = [
       applyHomography(H, canonAnchors[0].x + offsets[0].dx, canonAnchors[0].y + offsets[0].dy),
@@ -805,7 +818,6 @@ export async function verifySdmqrImage(
     ];
     const Hnext = computeHomography(canonAnchors, refinedSrc);
     if (!Hnext) break;
-    srcAnchors = refinedSrc;
     H = Hnext;
   }
 
